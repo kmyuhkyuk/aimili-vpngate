@@ -4,8 +4,8 @@
 
 **面向 Linux VPS 的 VPNGate 节点管理与 HTTP / HTTPS / SOCKS5 代理网关**
 
-[![正式版本](https://img.shields.io/github/v/release/baoweise-bot/aimili-vpngate?style=flat-square&label=正式版&color=16a34a)](https://github.com/baoweise-bot/aimili-vpngate/releases/latest)
-[![Docker](https://img.shields.io/badge/Docker-amd64%20%7C%20386%20%7C%20arm64%20%7C%20armv7-0ea5e9?style=flat-square&logo=docker&logoColor=white)](https://github.com/baoweise-bot/aimili-vpngate/pkgs/container/aimili-vpngate)
+[![正式版本](https://img.shields.io/github/v/release/OpenMili/aimili-vpngate?style=flat-square&label=正式版&color=16a34a)](https://github.com/OpenMili/aimili-vpngate/releases/latest)
+[![Docker](https://img.shields.io/badge/Docker-amd64%20%7C%20386%20%7C%20arm64%20%7C%20armv7-0ea5e9?style=flat-square&logo=docker&logoColor=white)](https://github.com/OpenMili/aimili-vpngate/pkgs/container/aimili-vpngate)
 [![License](https://img.shields.io/badge/License-GPL--3.0-334155?style=flat-square)](LICENSE)
 
 **简体中文** · [English](docs/README.en.md) · [日本語](docs/README.ja.md) · [한국어](docs/README.ko.md)
@@ -43,7 +43,7 @@ AimiliVPN 使用 Python 标准库管理 VPNGate 节点，提供节点获取与�
 | 本机代理 | `127.0.0.1:7928`，支持 HTTP、HTTPS `CONNECT` 和 SOCKS5 |
 | 源码部署 | x64、x86、ARM64、ARM32 Linux |
 | Docker 镜像 | `linux/amd64`、`linux/386`、`linux/arm64`、`linux/arm/v7` |
-| 更新通道 | GitHub `main` 正式分支 / 最新正式 Release |
+| 更新通道 | GitHub SHA-256 校验的 GitHub 正式 Release |
 
 > [!IMPORTANT]
 > **网络可用性提示：** 不同地区、数据中心和网络服务商可能限制 DNS、VPNGate API、GitHub 镜像或 VPN 协议。镜像与本地缓存只能提高节点列表的可用性，不能保证所有机型都能建立连接。部署前请确认所在地法律和 VPS 服务商条款允许使用 VPN/TUN。
@@ -51,22 +51,15 @@ AimiliVPN 使用 Python 标准库管理 VPNGate 节点，提供节点获取与�
 <a id="quick-install"></a>
 ## 快速安装
 
-使用 `root` 用户在受支持的 Linux VPS 上执行：
+在启用了 TUN/TAP 的 Linux VPS 上执行下面一条命令，输入 **1** 安装系统版，或输入 **2** 使用已有 Docker Engine 和 Compose 插件安装容器版。
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/main/install.sh)
+curl -fsSL https://github.com/OpenMili/aimili-vpngate/releases/latest/download/install.sh -o aimili.sh && sudo bash aimili.sh
 ```
 
-安装完成后，终端会显示 Web 后台完整地址、随机安全路径、登录账号和密码。输入 `ml` 可打开管理菜单。
+安装器会显示完整登录地址、随机账号和密码。新面板监听 `0.0.0.0`，从 `8787` 起选择空闲端口。安全组只需向你的管理 IP 放行显示的 TCP 端口。HTTP/SOCKS5 代理默认绑定回环地址。
 
-无人值守安装可显式跳过首次参数询问，并自动生成安全路径和登录凭据：
-
-```bash
-AIMILIVPN_NONINTERACTIVE=1 bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/main/install.sh)
-```
-
-> [!TIP]
-> 安装前请在 VPS 控制面板启用 TUN/TAP，并确认 `/dev/net/tun` 存在。Web 默认使用 TCP `8787`，安全组建议只允许自己的 IP 访问。
+**清理测试安装**：在同一目录执行 `sudo bash aimili.sh --purge`。这会删除本项目一键安装的实例、账号和节点数据。
 
 <a id="installation"></a>
 ## 完整安装
@@ -77,13 +70,19 @@ AIMILIVPN_NONINTERACTIVE=1 bash <(curl -Ls https://raw.githubusercontent.com/bao
 - 权限与组件：`root`、OpenVPN、iptables、策略路由和 TUN/TAP。
 - Windows 与 macOS 可作为代理客户端，但不能直接运行完整网关；Docker Desktop 也不等同于具备宿主机 TUN 能力的 Linux VPS。
 
-### 方式一：一键源码安装
+<a id="source-release"></a>
+### 方式一：手动安装源码发行包
+
+从 [GitHub Releases](https://github.com/OpenMili/aimili-vpngate/releases) 下载含新版安装器的发行包和同一发行版的 `sha256sums.txt`。在仅含这两个文件的目录中，以 `root` 核对后安装。首次部署需要先信任下载来源。
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/main/install.sh)
+sha256sum -c sha256sums.txt && \
+  tar -xzf aimilivpn-vX.Y.Z-linux-source.tar.gz && \
+  cd aimilivpn-vX.Y.Z-linux-source && \
+  bash install.sh
 ```
 
-安装器会部署到 `/opt/aimilivpn` 并注册系统服务。常用命令：
+安装器部署到 `/opt/aimilivpn` 并注册系统服务，需要 Python 3.9 或更新版本。使用 `AIMILIVPN_NONINTERACTIVE=1 bash install.sh` 自动生成初始凭据。已有安装会保留管理配置。
 
 ```bash
 ml                 # 打开管理菜单
@@ -91,33 +90,28 @@ ml status          # 查看状态、Web 地址和账号
 ml logs            # 查看实时日志
 ml restart         # 重启服务
 ml password        # 重设 Web 账号密码
-ml update          # 从 main 正式分支更新
+ml update          # 校验并安装最新正式发行版
+ml update vX.Y.Z   # 安装指定发行版
 ml uninstall       # 卸载
 ```
 
-需要先审查脚本时：
-
-```bash
-git clone --branch main --single-branch https://github.com/baoweise-bot/aimili-vpngate.git
-cd aimili-vpngate
-sudo bash install.sh
-```
-
-通用 Linux 源码包与 SHA-256 校验文件可在 [GitHub Releases](https://github.com/baoweise-bot/aimili-vpngate/releases/latest) 下载，版本变更记录也统一放在 Release Notes 中。
+开发测试可从已经审阅的源码目录执行 `sudo bash install.sh --local-dev`。本地开发模式由管理员手动更新。
 
 ### 方式二：Docker Compose
 
 Docker 主机需要 `/dev/net/tun`、host 网络以及 `NET_ADMIN`、`NET_RAW` 权限。
 
+需要借助上游代理时，可以在 Compose 的 `.env` 中设置 `OPENVPN_UPSTREAM_HTTP` 或 `OPENVPN_UPSTREAM_SOCKS`。例如，Docker Desktop 中可设置 `OPENVPN_UPSTREAM_HTTP=http://host.docker.internal:10808`。Linux VPS 使用 host 网络且代理就在同一台机器上时，可设置 `OPENVPN_UPSTREAM_HTTP=http://127.0.0.1:10808`。该设置也会用于 TCP OpenVPN 连接。节点源默认每个地址最多等待 10 秒，代理链路较慢时可通过 `API_SOURCE_DEADLINE_SECONDS=15` 调整。
+
 ```bash
-git clone --branch main --single-branch https://github.com/baoweise-bot/aimili-vpngate.git
+git clone --branch main --single-branch https://github.com/OpenMili/aimili-vpngate.git
 cd aimili-vpngate
 docker compose pull
 docker compose up -d
 docker logs -f aimilivpn
 ```
 
-正式镜像：`ghcr.io/baoweise-bot/aimili-vpngate:2.1`
+正式镜像：`ghcr.io/openmili/aimili-vpngate:2.1`
 
 更新容器：
 
@@ -142,7 +136,7 @@ docker run -d \
   -e LOCAL_PROXY_HOST=127.0.0.1 \
   -e LOCAL_PROXY_PORT=7928 \
   -v aimilivpn-data:/data \
-  ghcr.io/baoweise-bot/aimili-vpngate:2.1
+  ghcr.io/openmili/aimili-vpngate:2.1
 ```
 
 </details>
@@ -151,7 +145,7 @@ docker run -d \
 <summary><strong>无法拉取 GHCR 时在 VPS 本地构建</strong></summary>
 
 ```bash
-git clone --branch main --single-branch https://github.com/baoweise-bot/aimili-vpngate.git
+git clone --branch main --single-branch https://github.com/OpenMili/aimili-vpngate.git
 cd aimili-vpngate
 docker compose build
 docker compose up -d
@@ -167,26 +161,32 @@ docker compose up -d
 源码安装完成后，使用终端输出的地址访问：
 
 ```text
-http://VPS_IP:8787/随机安全路径/
+http://服务器公网IP:面板端口/随机安全路径/
 ```
 
 忘记地址时执行 `ml status`；需要重设账号密码时执行 `ml password`。
 
-Docker 用户可以读取首次启动时保存的 Web 配置：
+管理密码哈希保存在 `ui_auth.json`。Docker 首次登录凭据保存在仅容器管理员可读的文件中，成功登录后自动清除。
 
 ```bash
-docker exec aimilivpn cat /data/ui_auth.json
+docker exec aimilivpn cat /data/ui_bootstrap.json
 ```
 
-使用其中的 `secret_path`、`username` 和 `password` 登录，并在首次登录后修改安全路径和凭据。
+用该文件的 `secret_path`、`username` 和 `password` 登录。忘记后缀时读取 `ui_auth.json` 中的 `secret_path`。升级沿用原绑定地址和账号。面板对公网开放时，可用 HTTPS 反向代理保护登录流量。
 
 ### 2. 获取并连接节点
 
-1. 登录后台，等待首次节点加载完成，或点击“更新节点”。
-2. 按国家筛选节点，并使用“测试”检查本机实测延迟与可用性。
-3. 点击目标节点的“切换”；目标预检失败时，程序会尽量保留当前可用连接。
-4. 根据需要选择智能自动、固定国家或固定 IP 模式。
-5. 在状态区域确认 VPN 已连接，并核对当前出口 IP。
+1. 打开安装器给出的地址并登录。面板会自动连接首个检测通过的节点，同时显示其余节点的检测进度。
+2. 在节点列表中切换已通过检测的节点。点节点名称可以看入口地址、实测延迟、运营商和 IP 类型，也可以收藏或复测。
+3. 用「筛选」按国家、状态、IP 类型或收藏查看当前列表。后台获取哪些国家的节点由「管理 → 订阅范围」单独设置。
+4. 在「管理 → 代理与路由」选择自动、仅用收藏、固定地区或固定 IP，保存后生效。
+5. 首页显示服务器本机的代理地址和经代理实测的出口 IP。需要重新测试出口时，打开「管理 → 网关自检」。
+
+节点入口和实际出口分别查询。默认通过 [IPQuery](https://ipquery.io/) 的免费 HTTPS 接口获取归属资料，失败时尝试 [ipapi.is 匿名接口](https://ipapi.is/free-tier.html)。类型证据不足时，再按 ASN 查询 GitHub 上 [ipverse/as-ip-blocks](https://github.com/ipverse/as-ip-blocks) 的公开分类。运营商网络标为「疑似住宅 IP」，无法判断时显示「未能确认」。查询在后台分批进行，成功结果缓存 7 天，临时失败会重试。公开接口仅接收待查询的公网 IP，GitHub 查询使用 ASN。
+
+官方接口失败时，程序会尝试 [GitHub Pages 备用订阅](https://openmili.github.io/aimili-vpngate/vpngate.csv)，随后读取本地快照。Actions 按每 15 分钟调度，镜像实际更新时间以[快照元数据](https://openmili.github.io/aimili-vpngate/vpngate.meta.json)中的 `generated_at_iso` 为准。GitHub 可能延迟执行定时任务。客户端会提示超过 30 分钟的快照，备用订阅里的节点仍需检测。
+
+首次启动会同时获取订阅并验证一个启动候选。重启时优先复测上次使用的节点。每轮检测覆盖当前订阅范围内的全部候选，默认最多同时检测 5 个（`NODE_PROBE_WORKERS`）。每条结果会自动同步到网页。检测通过后即可切换，当前连接可在后台检测期间继续使用。可用节点在前，按国家代码分组，同国按实测延迟排列。检测中及待检测的节点居中，不可用节点排在最后。每页显示 50 条。
 
 ### 3. 在 VPS 本机使用代理
 
@@ -251,7 +251,7 @@ ssh -N \
 | 项目网站 / 交流论坛 | 公告、经验交流与讨论 | [339936.xyz](https://339936.xyz) |
 | Telegram 群 | 即时交流 | [t.me/arestemple](https://t.me/arestemple) |
 | YouTube 教程 | 安装和使用视频 | [观看视频](https://www.youtube.com/watch?v=s-ATfXR8BpI) |
-| GitHub Issues | 可复现的问题与功能建议 | [提交 Issue](https://github.com/baoweise-bot/aimili-vpngate/issues) |
+| GitHub Issues | 可复现的问题与功能建议 | [提交 Issue](https://github.com/OpenMili/aimili-vpngate/issues) |
 
 <a id="legal"></a>
 ## 使用范围与法律声明
@@ -268,6 +268,6 @@ ssh -N \
 
 <div align="center">
 
-[正式版本](https://github.com/baoweise-bot/aimili-vpngate/releases/latest) · [问题反馈](https://github.com/baoweise-bot/aimili-vpngate/issues) · [GPL-3.0 License](LICENSE)
+[正式版本](https://github.com/OpenMili/aimili-vpngate/releases/latest) · [问题反馈](https://github.com/OpenMili/aimili-vpngate/issues) · [GPL-3.0 License](LICENSE)
 
 </div>

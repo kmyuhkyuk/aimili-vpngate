@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import ipaddress
 import json
 import os
 import queue
@@ -11,8 +12,10 @@ import secrets
 import select
 import shlex
 import signal
+import errno
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -20,6 +23,8 @@ import urllib.request
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging import LogRecord
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 import concurrent.futures
@@ -37,7 +42,7 @@ class DualStackHTTPServer(ThreadingHTTPServer):
         try:
             super().__init__(server_address, RequestHandlerClass, bind_and_activate)
         except OSError as e:
-            if self.address_family == socket.AF_INET6:
+            if self.address_family == socket.AF_INET6 and e.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
                 fallback_host = "0.0.0.0" if host in ("::", "") else "127.0.0.1"
                 print(f"[警告] 绑定 Web 管理后台 IPv6 {host}:{port} 失败 ({e})，正在尝试回退至 IPv4 {fallback_host} ...", flush=True)
                 # 关闭第一次失败时可能已创建的 socket
@@ -50,6 +55,29 @@ class DualStackHTTPServer(ThreadingHTTPServer):
             else:
                 raise e
 
+    worker_slots = threading.BoundedSemaphore(64)
+
+    def get_request(self):
+        conn, address = super().get_request()
+        conn.settimeout(10)
+        return conn, address
+
+    def process_request(self, request, client_address):
+        if not self.worker_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.worker_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.worker_slots.release()
+
     def server_bind(self):
         if self.address_family == socket.AF_INET6:
             try:
@@ -58,6 +86,8 @@ class DualStackHTTPServer(ThreadingHTTPServer):
                 pass
         super().server_bind()
 
+import auth_store
+import panel_access
 import vpn_utils
 import proxy_server
 import snapshot_utils
@@ -95,30 +125,28 @@ def ports_conflict(web_port: Any, proxy_port: Any) -> bool:
         return False
 
 API_HTTPS_URL = os.environ.get("VPNGATE_API_HTTPS_URL", "https://www.vpngate.net/api/iphone/").strip()
-API_HTTP_URL = os.environ.get("VPNGATE_API_HTTP_URL", "http://www.vpngate.net/api/iphone/").strip()
+API_HTTP_URL = os.environ.get("VPNGATE_API_HTTP_URL", "").strip()
 MIRROR_HTTPS_URL = os.environ.get(
     "VPNGATE_MIRROR_HTTPS_URL",
-    "https://baoweise-bot.github.io/aimili-vpngate/vpngate.csv",
+    "https://openmili.github.io/aimili-vpngate/vpngate.csv",
 ).strip()
 MIRROR_HTTP_URL = os.environ.get(
     "VPNGATE_MIRROR_HTTP_URL",
-    "http://baoweise-bot.github.io/aimili-vpngate/vpngate.csv",
+    "",
 ).strip()
 MIRROR_META_URL = os.environ.get(
     "VPNGATE_MIRROR_META_URL",
-    "https://baoweise-bot.github.io/aimili-vpngate/vpngate.meta.json",
+    "https://openmili.github.io/aimili-vpngate/vpngate.meta.json",
 ).strip()
 # Kept as the primary URL for diagnostics and backwards-compatible state output.
 API_URL = API_HTTPS_URL
 FETCH_INTERVAL_SECONDS = env_int("FETCH_INTERVAL_SECONDS", 1260, 1)
 CHECK_INTERVAL_SECONDS = env_int("CHECK_INTERVAL_SECONDS", 1260, 1)
-TARGET_VALID_NODES = env_int("TARGET_VALID_NODES", 3, 1)
 MAX_SCAN_ROWS = env_int("MAX_SCAN_ROWS", 300, 1)
 API_FETCH_TIMEOUT_SECONDS = env_int("API_FETCH_TIMEOUT_SECONDS", 10, 1, 60)
-API_SOURCE_DEADLINE_SECONDS = env_int("API_SOURCE_DEADLINE_SECONDS", 6, 2, 30)
+API_SOURCE_DEADLINE_SECONDS = env_int("API_SOURCE_DEADLINE_SECONDS", 10, 2, 30)
 OPENVPN_TEST_TIMEOUT_SECONDS = env_int("OPENVPN_TEST_TIMEOUT_SECONDS", 35, 1)
 MANUAL_TEST_NODE_LIMIT = env_int("MANUAL_TEST_NODE_LIMIT", 5, 1, 20)
-INITIAL_CONNECT_TEST_LIMIT = env_int("INITIAL_CONNECT_TEST_LIMIT", 10, 1, 50)
 NODE_PROBE_WORKERS = env_int("NODE_PROBE_WORKERS", 5, 1, 20)
 PROXY_FAILURE_THRESHOLD = env_int("PROXY_FAILURE_THRESHOLD", 3, 1, 10)
 SWITCH_PREFLIGHT_MAX_AGE_SECONDS = env_int("SWITCH_PREFLIGHT_MAX_AGE_SECONDS", 180, 0, 3600)
@@ -127,7 +155,12 @@ OPENVPN_AUTH_USER = os.environ.get("OPENVPN_AUTH_USER", "vpn")
 OPENVPN_AUTH_PASS = os.environ.get("OPENVPN_AUTH_PASS", "vpn")
 LOCAL_PROXY_HOST = os.environ.get("LOCAL_PROXY_HOST", "127.0.0.1")
 LOCAL_PROXY_PORT = env_int("LOCAL_PROXY_PORT", 7928, 1, 65535)
-UI_HOST = os.environ.get("UI_HOST", "::")
+UI_HOST = os.environ.get("UI_HOST", "0.0.0.0")
+UI_SESSION_TTL_SECONDS = env_int("UI_SESSION_TTL_SECONDS", 12 * 3600, 60, 30 * 86400)
+UI_TRUST_LOOPBACK_PROXY = os.environ.get("UI_TRUST_LOOPBACK_PROXY") == "1"
+POLICY_ROUTE_TABLE = env_int("VPNGATE_ROUTE_TABLE", 19709, 256, 2**31 - 1)
+POLICY_ROUTE_PRIORITY = env_int("VPNGATE_ROUTE_PRIORITY", 19709, 1, 32765)
+POLICY_ROUTE_PROTOCOL = "231"
 UI_PORT = env_int("UI_PORT", 8787, 1, 65535)
 INVALID_BACKOFF_SECONDS = env_int("INVALID_BACKOFF_SECONDS", 30 * 60, 1)
 DEPLOYMENT_MODE = os.environ.get("DEPLOYMENT_MODE", "source").strip().lower()
@@ -141,14 +174,14 @@ UPDATE_COMMAND = (
 )
 
 ROOT_DIR = Path(sys.executable).resolve().parent if globals().get("__compiled__") else Path(__file__).resolve().parent
-DEFAULT_APP_VERSION = "2.1.5"
+DEFAULT_APP_VERSION = "2.1.10"
 try:
     _version_text = (ROOT_DIR / "VERSION").read_text(encoding="utf-8").strip()
 except OSError:
     _version_text = DEFAULT_APP_VERSION
 APP_VERSION = _version_text if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", _version_text) else DEFAULT_APP_VERSION
 APP_VERSION_LABEL = f"V{APP_VERSION} 正式版"
-GITHUB_REPOSITORY = "baoweise-bot/aimili-vpngate"
+GITHUB_REPOSITORY = "OpenMili/aimili-vpngate"
 GITHUB_REPOSITORY_URL = f"https://github.com/{GITHUB_REPOSITORY}"
 GITHUB_MAIN_BRANCH_URL = f"{GITHUB_REPOSITORY_URL}/tree/main"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest"
@@ -163,14 +196,25 @@ API_CACHE_FILE = DATA_DIR / "api_snapshot.csv"
 API_CACHE_META_FILE = DATA_DIR / "api_snapshot.meta.json"
 BUNDLED_SNAPSHOT_FILE = ROOT_DIR / "mirror" / "vpngate.csv"
 WEB_LOG_MAX_ENTRIES = 500
+_last_cleanup_time = 0.0
 
 lock = threading.RLock()
+node_changes = threading.Condition(lock)
+node_revision = time.time_ns()
+node_watch_slots = threading.BoundedSemaphore(16)
+policy_routing_lock = threading.RLock()
+service_stopping = threading.Event()
+service_http_server: ThreadingHTTPServer | None = None
+openvpn_processes: set[subprocess.Popen[str]] = set()
+login_attempts: dict[str, deque[float]] = {}
 maintenance_lock = threading.Lock()
 connection_attempt_lock = threading.Lock()
 background_refill_lock = threading.Lock()
 background_refill_cancel_event = threading.Event()
 background_refill_thread: threading.Thread | None = None
-active_sessions: dict[str, float] = {}
+# Expiration and the credentials in effect at login. External changes by ml
+# invalidate existing sessions just as changes made through the Web UI do.
+active_sessions: dict[str, tuple[float, str, str]] = {}
 active_openvpn_process: subprocess.Popen[str] | None = None
 pending_openvpn_process: subprocess.Popen[str] | None = None
 active_connection_cancel_event: threading.Event | None = None
@@ -187,6 +231,8 @@ last_checker_heartbeat = 0.0
 last_pinger_heartbeat = 0.0
 server_start_time = time.time()
 ip_enrichment_wakeup = threading.Event()
+verified_node_wakeup = threading.Event()
+connecting_node_id = ""
 
 IP_ENRICHMENT_FIELDS = (
     "owner",
@@ -207,6 +253,9 @@ IP_ENRICHMENT_FIELDS = (
 class ConnectionCancelled(RuntimeError):
     pass
 
+class NodeNotReady(RuntimeError):
+    pass
+
 class SourceDeadlineExceeded(TimeoutError):
     pass
 
@@ -214,22 +263,31 @@ def purge_expired_sessions(now: float | None = None) -> int:
     current_time = time.time() if now is None else now
     with lock:
         expired_tokens = [
-            token for token, expires_at in active_sessions.items()
-            if expires_at <= current_time
+            token for token, session in active_sessions.items()
+            if session[0] <= current_time
         ]
         for token in expired_tokens:
             active_sessions.pop(token, None)
     return len(expired_tokens)
 
+def write_private_text(path: Path, text: str) -> None:
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def ensure_dirs() -> None:
     DATA_DIR.mkdir(exist_ok=True, parents=True)
     CONFIG_DIR.mkdir(exist_ok=True, parents=True)
     if not AUTH_FILE.exists():
-        AUTH_FILE.write_text(f"{OPENVPN_AUTH_USER}\n{OPENVPN_AUTH_PASS}\n", encoding="utf-8")
-        try:
-            AUTH_FILE.chmod(0o600)
-        except OSError:
-            pass
+        write_private_text(AUTH_FILE, f"{OPENVPN_AUTH_USER}\n{OPENVPN_AUTH_PASS}\n")
+    else:
+        AUTH_FILE.chmod(0o600)
 
 def upstream_proxy_auth_file() -> str | None:
     username, password = vpn_utils.get_upstream_proxy_auth()
@@ -237,31 +295,25 @@ def upstream_proxy_auth_file() -> str | None:
         return None
     try:
         DATA_DIR.mkdir(exist_ok=True, parents=True)
-        UPSTREAM_PROXY_AUTH_FILE.write_text(f"{username}\n{password or ''}\n", encoding="utf-8")
-        try:
-            UPSTREAM_PROXY_AUTH_FILE.chmod(0o600)
-        except OSError:
-            pass
+        write_private_text(UPSTREAM_PROXY_AUTH_FILE, f"{username}\n{password or ''}\n")
         return str(UPSTREAM_PROXY_AUTH_FILE)
     except Exception as exc:
         print(f"[上游代理认证] 写入认证文件失败: {exc}", flush=True)
         return None
 
+def notify_node_changes() -> None:
+    global node_revision
+    with node_changes:
+        node_revision += 1
+        node_changes.notify_all()
+
+
 def write_json(path: Path, data: Any) -> None:
     with lock:
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        if path.name == "ui_auth.json":
-            try:
-                tmp.chmod(0o600)
-            except OSError:
-                pass
-        tmp.replace(path)
-        if path.name == "ui_auth.json":
-            try:
-                path.chmod(0o600)
-            except OSError:
-                pass
+        write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+        if path in (NODES_FILE, STATE_FILE, DATA_DIR / "ui_auth.json"):
+            notify_node_changes()
+
 
 def read_json(path: Path, default: Any) -> Any:
     with lock:
@@ -317,8 +369,8 @@ def load_ui_config() -> dict[str, Any]:
         auth_file = DATA_DIR / "ui_auth.json"
         config = {
             "username": "",
-            "secret_path": "EJsW2EeBo9lY",
-            "password": "",
+            "secret_path": "",
+            "password_hash": "",
             "host": UI_HOST,
             "port": UI_PORT,
             "proxy_port": LOCAL_PROXY_PORT,
@@ -344,15 +396,26 @@ def load_ui_config() -> dict[str, Any]:
                 for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries"]:
                     if key not in data:
                         updated = True
-            except Exception:
-                pass
-        
+            except (OSError, ValueError, AttributeError) as exc:
+                raise ValueError(f"无法读取管理配置 {auth_file}") from exc
+
+        if not config.get("secret_path"):
+            config["secret_path"] = secrets.token_hex(12)
+            updated = True
         if not config.get("username"):
             config["username"] = generate_random_username()
             updated = True
             
-        if not config.get("password"):
-            config["password"] = generate_random_password()
+        initial_password = None
+        if config.get("password") and not config.get("password_hash"):
+            auth_store.set_password(config, str(config["password"]))
+            updated = True
+        elif not config.get("password_hash"):
+            initial_password = generate_random_password()
+            auth_store.set_password(config, initial_password)
+            updated = True
+        if "password" in config:
+            config.pop("password")
             updated = True
 
         normalized_port = bounded_int(config.get("port"), UI_PORT, 1, 65535)
@@ -378,9 +441,14 @@ def load_ui_config() -> dict[str, Any]:
         if not auth_file.exists() or updated:
             try:
                 DATA_DIR.mkdir(exist_ok=True, parents=True)
+                if initial_password:
+                    write_json(DATA_DIR / "ui_bootstrap.json", {
+                        "username": config["username"], "password": initial_password,
+                        "secret_path": config["secret_path"],
+                    })
                 write_json(auth_file, config)
-            except Exception:
-                pass
+            except OSError as exc:
+                raise ValueError(f"无法保存管理配置 {auth_file}") from exc
                 
         return config
 
@@ -407,12 +475,6 @@ try:
         UI_HOST = _init_cfg["host"]
 except Exception:
     pass
-
-def get_session_token(password: str, username: str = "admin") -> str:
-    salt = "aimilivpn_secure_salt_2026"
-    return hashlib.sha256((username + ":" + password + salt).encode("utf-8")).hexdigest()
-
-_last_cleanup_time = 0.0
 
 def cleanup_old_logs(logs_dir: Path) -> None:
     global _last_cleanup_time
@@ -482,8 +544,14 @@ def set_state(**updates: Any) -> None:
     # Keep the read-modify-write transaction atomic across background threads.
     with lock:
         state = get_state()
+        new_exit = updates.get("proxy_ip", state.get("proxy_ip"))
+        exit_changed = new_exit != state.get("proxy_ip") or (updates.get("proxy_ok") and not state.get("proxy_ok"))
+        if exit_changed or updates.get("proxy_ok") is False:
+            state.pop("exit_ip_info", None)
         state.update(updates)
         write_json(STATE_FILE, state)
+        if exit_changed and state.get("proxy_ok"):
+            ip_enrichment_wakeup.set()
 
 def read_nodes() -> list[dict[str, Any]]:
     raw = read_json(NODES_FILE, [])
@@ -501,14 +569,13 @@ def get_state() -> dict[str, Any]:
     state.setdefault("api_url", API_URL)
     state.setdefault("mirror_url", MIRROR_HTTPS_URL)
     state.setdefault("last_fetch_source", "")
-    state.setdefault("target_valid_nodes", TARGET_VALID_NODES)
     state.setdefault("fetch_interval_seconds", FETCH_INTERVAL_SECONDS)
     state.setdefault("check_interval_seconds", CHECK_INTERVAL_SECONDS)
     _proxy_display = f"[{LOCAL_PROXY_HOST}]" if ":" in LOCAL_PROXY_HOST else LOCAL_PROXY_HOST
     state["local_proxy"] = f"http://{_proxy_display}:{LOCAL_PROXY_PORT}"
     state.setdefault("last_fetch_status", "not_started")
     state.setdefault("last_check_message", "")
-    state.setdefault("pending_node_id", "")
+    state["pending_node_id"] = connecting_node_id
     state.setdefault("tunnel_ready", False)
     state.setdefault("proxy_ready", bool(state.get("proxy_ok", False)))
     state.setdefault("blacklisted_nodes", 0)
@@ -521,8 +588,8 @@ def get_state() -> dict[str, Any]:
     ui_cfg = load_ui_config()
     state["username"] = ui_cfg.get("username", "admin")
     state["port"] = ui_cfg.get("port", 8787)
-    state["secret_path"] = ui_cfg.get("secret_path", "EJsW2EeBo9lY")
-    state["password_set"] = bool(ui_cfg.get("password"))
+    state["secret_path"] = ui_cfg["secret_path"]
+    state["password_set"] = bool(ui_cfg.get("password_hash"))
     state["proxy_port"] = ui_cfg.get("proxy_port", 7928)
     state["routing_mode"] = ui_cfg.get("routing_mode", "auto")
     state["force_country"] = ui_cfg.get("force_country", "")
@@ -882,20 +949,6 @@ def check_latest_release() -> dict[str, Any]:
         "update_command": UPDATE_COMMAND,
     }
 
-def is_certificate_verification_error(exc: BaseException) -> bool:
-    import ssl
-
-    current: BaseException | None = exc
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, ssl.SSLCertVerificationError):
-            return True
-        reason = getattr(current, "reason", None)
-        cause = getattr(current, "__cause__", None)
-        current = reason if isinstance(reason, BaseException) else cause
-    return False
-
 def parse_vpngate_rows(text: str) -> list[dict[str, str]]:
     return snapshot_utils.parse_and_validate_snapshot(text, max_rows=MAX_SCAN_ROWS)
 
@@ -978,8 +1031,8 @@ def row_to_node(row: dict[str, str], config_text: str) -> dict[str, Any]:
 def api_network_sources() -> list[tuple[str, str]]:
     configured = [
         ("official_https", API_HTTPS_URL),
-        ("official_http", API_HTTP_URL),
         ("github_pages_https", MIRROR_HTTPS_URL),
+        ("official_http", API_HTTP_URL),
         ("github_pages_http_redirect_https", MIRROR_HTTP_URL),
     ]
     sources: list[tuple[str, str]] = []
@@ -1020,24 +1073,25 @@ def cache_api_snapshot(text: str, source: str) -> None:
             },
         )
 
-def read_mirror_freshness() -> tuple[float, str]:
-    if not MIRROR_META_URL:
-        return 0.0, ""
-    try:
-        raw = fetch_api_text_with_deadline(MIRROR_META_URL, True, deadline_seconds=2)
-        meta = json.loads(raw)
-        generated_at = float(meta.get("generated_at", 0) or 0)
-        if generated_at <= 0:
-            return 0.0, ""
-        age_seconds = max(0, int(time.time() - generated_at))
-        if age_seconds < 3600:
-            age_text = f"{max(1, age_seconds // 60)} 分钟"
-        else:
-            age_text = f"{age_seconds / 3600:.1f} 小时"
-        return generated_at, f"镜像生成于 {age_text}前"
-    except Exception as exc:
-        print(f"[镜像元数据] 读取失败: {exc}", flush=True)
-        return 0.0, "镜像生成时间未知"
+def read_mirror_freshness(csv_text: str) -> tuple[float, str]:
+    if not MIRROR_META_URL.startswith("https://"):
+        raise ValueError("镜像元数据需要 HTTPS 地址")
+    raw = fetch_api_text_with_deadline(MIRROR_META_URL, True, deadline_seconds=5)
+    meta = json.loads(raw)
+    encoded = csv_text.encode("utf-8")
+    if meta.get("sha256") != hashlib.sha256(encoded).hexdigest() or meta.get("byte_count") != len(encoded):
+        raise ValueError("GitHub Pages 快照与元数据不一致")
+    generated_at = float(meta["generated_at"])
+    if not 0 < generated_at <= time.time() + 300:
+        raise ValueError("GitHub Pages 快照生成时间无效")
+    age_seconds = max(0, int(time.time() - generated_at))
+    if age_seconds < 3600:
+        age = f"{max(1, age_seconds // 60)} 分钟"
+    else:
+        age = f"{age_seconds / 3600:.1f} 小时"
+    freshness = "，超过 30 分钟更新目标" if age_seconds > 1800 else ""
+    return generated_at, f"镜像生成于 {age}前{freshness}"
+
 
 def rows_to_candidates(
     rows: list[dict[str, str]],
@@ -1050,8 +1104,9 @@ def rows_to_candidates(
         if not ip or ip in seen_ips:
             continue
         try:
-            config_text = decode_config(row.get("OpenVPN_ConfigData_Base64", ""))
-            snapshot_utils.validate_openvpn_config(config_text)
+            config_text = snapshot_utils.validate_openvpn_config(
+                decode_config(row.get("OpenVPN_ConfigData_Base64", ""))
+            )
             node = row_to_node(row, config_text)
         except Exception as row_exc:
             print(f"[fetch_candidates] 跳过损坏或不安全的节点配置记录: {row_exc}", flush=True)
@@ -1096,6 +1151,11 @@ def fetch_candidates() -> list[dict[str, Any]]:
             if not candidates:
                 raise ValueError("节点源通过格式校验，但没有未被屏蔽的候选节点")
 
+            mirror_generated_at = 0.0
+            mirror_freshness = ""
+            if source_name.startswith("github_pages"):
+                mirror_generated_at, mirror_freshness = read_mirror_freshness(api_text)
+
             # Plain HTTP remains available for older machines, but never replaces
             # the last snapshot obtained through an authenticated HTTPS channel.
             if url.startswith("https://"):
@@ -1110,10 +1170,6 @@ def fetch_candidates() -> list[dict[str, Any]]:
                 if discovery_countries
                 else f"保留全部 {len(filtered_candidates)} 个"
             )
-            mirror_generated_at = 0.0
-            mirror_freshness = ""
-            if source_name.startswith("github_pages"):
-                mirror_generated_at, mirror_freshness = read_mirror_freshness()
             source_note = f"，{mirror_freshness}" if mirror_freshness else ""
 
             set_state(
@@ -1250,19 +1306,21 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
             "--auth-nocache",
             "--remote-cert-tls",
             "server",
+            "--script-security",
+            "1",
+            "--tls-version-min",
+            "1.2",
         ]
     )
     
     version = get_openvpn_version()
     if version >= 2.5:
+        command.extend(["--allow-compression", "no"])
         command.extend(["--data-ciphers", "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"])
     else:
         command.extend(["--ncp-ciphers", "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"])
 
     command.extend(["--verb", "3"])
-    
-    if os.path.exists("/etc/ssl/certs"):
-        command.extend(["--capath", "/etc/ssl/certs"])
     
     try:
         content = Path(config_file).read_text(encoding="utf-8", errors="replace")
@@ -1285,22 +1343,26 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
     return command
 
 def stop_process(process: subprocess.Popen[str] | None) -> None:
-    if process is None or process.poll() is not None:
+    if process is None:
         return
     try:
-        process.terminate()
-    except OSError:
-        return
-    try:
-        process.wait(timeout=8)
-    except subprocess.TimeoutExpired:
-        try:
-            process.kill()
-        except OSError:
-            pass
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        with lock:
+            openvpn_processes.discard(process)
 
-def begin_connection_attempt() -> tuple[int, threading.Event]:
-    global connection_epoch, active_connection_cancel_event, is_connecting
+def begin_connection_attempt(node_id: str = "") -> tuple[int, threading.Event]:
+    global connection_epoch, active_connection_cancel_event, is_connecting, connecting_node_id
+    if service_stopping.is_set():
+        raise ConnectionCancelled("服务正在停止")
     if not connection_attempt_lock.acquire(blocking=False):
         raise RuntimeError("当前已有连接切换任务正在运行，请稍后再试")
 
@@ -1312,6 +1374,7 @@ def begin_connection_attempt() -> tuple[int, threading.Event]:
         connection_epoch += 1
         token = connection_epoch
         active_connection_cancel_event = cancel_event
+        connecting_node_id = node_id
         is_connecting = True
     return token, cancel_event
 
@@ -1320,13 +1383,15 @@ def connection_attempt_is_current(token: int, cancel_event: threading.Event) -> 
         return token == connection_epoch and not cancel_event.is_set()
 
 def finish_connection_attempt(token: int, cancel_event: threading.Event) -> None:
-    global active_connection_cancel_event, is_connecting
+    global active_connection_cancel_event, is_connecting, connecting_node_id
     with lock:
         if active_connection_cancel_event is cancel_event:
             active_connection_cancel_event = None
+            connecting_node_id = ""
         if token == connection_epoch:
             is_connecting = False
     connection_attempt_lock.release()
+    notify_node_changes()
 
 def cancel_pending_connection_attempt() -> None:
     global connection_epoch, pending_openvpn_process, is_connecting
@@ -1372,7 +1437,7 @@ def kill_existing_openvpn_processes() -> None:
                 continue
             cmdline = " ".join(args)
             executable = Path(args[0]).name.lower()
-            if "openvpn" not in executable and "openvpn" not in cmdline.lower():
+            if executable != Path(split_openvpn_command()[0]).name.lower():
                 continue
             if any(marker and marker in cmdline for marker in own_markers):
                 try:
@@ -1397,6 +1462,19 @@ def kill_existing_openvpn_processes() -> None:
             print(f"[Cleanup] Terminated AimiliVPN OpenVPN processes: {killed_pids}", flush=True)
     except Exception as e:
         print(f"[Cleanup Error] Failed to kill existing OpenVPN processes: {e}", flush=True)
+
+def cleanup_stale_configs(now: float | None = None) -> None:
+    cutoff = (time.time() if now is None else now) - 7 * 86400
+    current = {f"{node['id']}.ovpn" for node in read_nodes() if node.get("id")}
+    for path in CONFIG_DIR.glob("*.ovpn"):
+        if path.name in current or not re.fullmatch(r"[A-Za-z0-9_.-]+\.ovpn", path.name):
+            continue
+        try:
+            if not path.is_symlink() and path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            continue
+
 
 def update_handshake_status(line_lower: str) -> None:
     status_map = {
@@ -1427,6 +1505,14 @@ def run_openvpn_until_ready(
 ) -> tuple[bool, str, subprocess.Popen[str] | None]:
     global pending_openvpn_process
     limit = timeout if timeout is not None else OPENVPN_TEST_TIMEOUT_SECONDS
+    if service_stopping.is_set():
+        return False, "服务正在停止", None
+    try:
+        path = Path(config_file)
+        sanitized = snapshot_utils.validate_openvpn_config(path.read_bytes().decode("utf-8"))
+        write_private_text(path, sanitized)
+    except (ValueError, OSError) as exc:
+        return False, f"[ERR_OVPN_CONFIG_INVALID] 不安全或无法读取的节点配置: {exc}", None
     try:
         process = subprocess.Popen(
             openvpn_command(config_file, route_nopull, dev),
@@ -1442,12 +1528,14 @@ def run_openvpn_until_ready(
     except OSError as exc:
         return False, f"[错误代码 2002] [ERR_OVPN_START_FAILED] openvpn 启动失败: {exc}。原因: 系统权限不足或配置冲突。", None
 
-    if track_pending:
-        with lock:
-            if cancel_event is not None and cancel_event.is_set():
-                stop_process(process)
-                return False, "连接操作已取消", None
+    with lock:
+        openvpn_processes.add(process)
+        cancelled_before_start = service_stopping.is_set() or (cancel_event is not None and cancel_event.is_set())
+        if track_pending and not cancelled_before_start:
             pending_openvpn_process = process
+    if cancelled_before_start:
+        stop_process(process)
+        return False, "连接操作已取消", None
 
     lines: queue.Queue[str | None] = queue.Queue()
     startup_done = [False]
@@ -1480,7 +1568,7 @@ def run_openvpn_until_ready(
     cancelled = False
     message = "OpenVPN did not complete initialization."
     while time.time() - started < limit:
-        if cancel_event is not None and cancel_event.is_set():
+        if service_stopping.is_set() or (cancel_event is not None and cancel_event.is_set()):
             cancelled = True
             message = "连接操作已取消"
             break
@@ -1541,69 +1629,56 @@ def run_openvpn_until_ready(
     return ok, message, process
 
 
-def setup_policy_routing(interface: str = "tun0") -> bool:
-    try:
-        subprocess.run(["ip", "rule", "del", "table", "100"], capture_output=True, timeout=2)
-    except Exception:
-        pass
-    try:
-        subprocess.run(["ip", "route", "flush", "table", "100"], capture_output=True, timeout=2)
-    except Exception:
-        pass
-    
-    success = False
-    for attempt in range(1, 4):
-        try:
-            subprocess.run(["ip", "route", "add", "default", "dev", interface, "table", "100"], check=True, timeout=2)
-            subprocess.run(["ip", "rule", "add", "oif", interface, "table", "100"], check=True, timeout=2)
-            # 配置反向路径过滤 rp_filter 为 loose 模式 (2)，防止回包被内核静默丢弃
-            for proc_path in ["all", "default", interface]:
-                try:
-                    subprocess.run(["sysctl", "-w", f"net.ipv4.conf.{proc_path}.rp_filter=2"], capture_output=True, timeout=2)
-                except Exception:
-                    pass
-            print(f"[policy_routing] Enabled policy routing for interface {interface} (attempt {attempt} success)", flush=True)
-            success = True
-            break
-        except Exception as e:
-            print(f"[policy_routing] Attempt {attempt} failed to enable policy routing: {e}", flush=True)
-            time.sleep(1)
-            
-    if not success:
-        print("[路由配置失败] [错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败。原因: 无法向路由表 100 添加默认路由，这可能会导致通过 VPN 接口的出站路由无法正常解析。请检查系统是否支持策略路由、iproute2 工具是否完整，以及是否具有 root 权限。", flush=True)
-        log_to_json("ERROR", "Routing", "[错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败。原因: 无法向路由表 100 添加默认路由")
-    return success
+def _routing_specs(interface: str) -> tuple[list[str], list[str]]:
+    table = str(POLICY_ROUTE_TABLE)
+    route = ["default", "dev", interface, "table", table, "proto", POLICY_ROUTE_PROTOCOL]
+    rule = ["pref", str(POLICY_ROUTE_PRIORITY), "oif", interface, "table", table, "protocol", POLICY_ROUTE_PROTOCOL]
+    return route, rule
 
-def cleanup_policy_routing() -> None:
-    try:
-        subprocess.run(["ip", "rule", "del", "table", "100"], capture_output=True, timeout=2)
-        subprocess.run(["ip", "route", "flush", "table", "100"], capture_output=True, timeout=2)
-        print("[policy_routing] Cleared policy routing table 100", flush=True)
-    except Exception:
-        pass
+
+def setup_policy_routing(interface: str = "tun0") -> bool:
+    with policy_routing_lock:
+        cleanup_policy_routing(interface)
+        route, rule = _routing_specs(interface)
+        route_added = False
+        try:
+            subprocess.run(["ip", "-4", "route", "add", *route], check=True, capture_output=True, timeout=2)
+            route_added = True
+            subprocess.run(["ip", "-4", "rule", "add", *rule], check=True, capture_output=True, timeout=2)
+        except (OSError, subprocess.SubprocessError) as exc:
+            if route_added:
+                cleanup_policy_routing(interface)
+            log_to_json("ERROR", "Routing", f"[ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败: {exc}")
+            return False
+        # Scope loose reverse-path filtering to the transient VPN interface.
+        try:
+            subprocess.run(["sysctl", "-w", f"net.ipv4.conf.{interface}.rp_filter=2"], capture_output=True, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        print(f"[policy_routing] Enabled dedicated routing for {interface}", flush=True)
+        return True
+
+
+def cleanup_policy_routing(interface: str = "tun0") -> None:
+    with policy_routing_lock:
+        route, rule = _routing_specs(interface)
+        for args in (["rule", "del", *rule], ["route", "del", *route]):
+            try:
+                subprocess.run(["ip", "-4", *args], capture_output=True, timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
 
 def stop_active_openvpn() -> None:
     global active_openvpn_process, active_openvpn_node_id
-    with lock:
+    with policy_routing_lock:
+        with lock:
+            process = active_openvpn_process
+            active_openvpn_process = None
+            active_openvpn_node_id = ""
         cleanup_policy_routing()
-        config_to_delete = None
-        if active_openvpn_node_id:
-            nodes = read_nodes()
-            node = next((item for item in nodes if item.get("id") == active_openvpn_node_id), None)
-            if node:
-                config_to_delete = node.get("config_file")
-                
-        stop_process(active_openvpn_process)
-        active_openvpn_process = None
-        active_openvpn_node_id = ""
-        
-        if config_to_delete:
-            try:
-                path = Path(config_to_delete)
-                if path.exists():
-                    path.unlink()
-            except Exception:
-                pass
+        stop_process(process)
+
 
 def active_openvpn_running() -> bool:
     return active_openvpn_process is not None and active_openvpn_process.poll() is None
@@ -1620,67 +1695,66 @@ def connection_ready_for_ui(state: dict[str, Any] | None = None) -> bool:
     )
 
 def sort_all_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    available_nodes = sorted(
-        [n for n in nodes if n.get("probe_status") == "available" or n.get("active")],
-        key=lambda n: (
-            0 if n.get("ip_type") in ("residential", "mobile") else 1,
-            parse_int(n.get("latency_ms")) or 999999,
-            -parse_int(n.get("score"))
-        )
-    )
-    untested_nodes = sorted(
-        [n for n in nodes if n.get("probe_status") in ("not_checked", "testing") and not n.get("active")],
-        key=lambda n: (-parse_int(n.get("score")), parse_int(n.get("ping")))
-    )
-    unavailable_nodes = sorted(
-        [n for n in nodes if n.get("probe_status") == "unavailable" and not n.get("active")],
-        key=lambda n: (-parse_int(n.get("score")), -float(n.get("probed_at", 0)))
-    )
-    return available_nodes + untested_nodes + unavailable_nodes
+    def display_key(node: dict[str, Any]) -> tuple:
+        status = "available" if node.get("active") else node.get("probe_status")
+        rank = {"available": 0, "testing": 1, "unavailable": 3}.get(status, 2)
+        country = str(node.get("country_short") or node.get("country") or "~").upper()
+        return (rank, country, not node.get("active"), parse_int(node.get("latency_ms")) or 999999, str(node.get("id") or ""))
+
+    return sorted(nodes, key=display_key)
+
 
 def enrich_stored_nodes() -> int:
     """Enrich every listed IP, then merge only metadata into the latest state."""
     with lock:
         snapshot = read_nodes()
-    if not snapshot:
-        return 0
-
-    vpn_utils.enrich_ip_info(snapshot)
-    enriched_by_id = {
-        str(node.get("id") or ""): node
-        for node in snapshot
-        if node.get("id") and node.get("ip_type")
-    }
-    if not enriched_by_id:
-        return 0
-
+        initial = read_json(STATE_FILE, {})
+    exit_ip = vpn_utils.public_ip(initial.get("proxy_ip")) if initial.get("proxy_ok") else ""
+    if exit_ip:
+        snapshot.insert(0, {"ip": exit_ip})
     changed = 0
-    with lock:
-        current_nodes = read_nodes()
-        for current in current_nodes:
-            enriched = enriched_by_id.get(str(current.get("id") or ""))
-            if not enriched:
+    # Publish small groups while the rest are looking up. Network I/O stays outside the state lock.
+    for offset in range(0, len(snapshot), 8):
+        if service_stopping.is_set():
+            break
+        group = snapshot[offset:offset + 8]
+        vpn_utils.enrich_ip_info(group)
+        by_id = {node["id"]: node for node in group if node.get("id") and node.get("ip_type")}
+        with lock:
+            if exit_ip and offset == 0:
+                latest = read_json(STATE_FILE, {})
+                info = {key: group[0][key] for key in ("ip", *IP_ENRICHMENT_FIELDS) if key in group[0]}
+                if latest.get("proxy_ok") and latest.get("proxy_ip") == exit_ip and latest.get("exit_ip_info") != info:
+                    set_state(exit_ip_info=info)
+            if not by_id:
                 continue
-            for field in IP_ENRICHMENT_FIELDS:
-                new_value = enriched.get(field, "")
-                if current.get(field, "") != new_value:
-                    current[field] = new_value
-                    changed += 1
-        if changed:
-            write_json(NODES_FILE, sort_all_nodes(current_nodes))
+            current_nodes = read_nodes()
+            updated = 0
+            for node in current_nodes:
+                incoming = by_id.get(node.get("id"))
+                if not incoming or incoming.get("ip") != node.get("ip"):
+                    continue
+                for key in IP_ENRICHMENT_FIELDS:
+                    if key in incoming and node.get(key) != incoming[key]:
+                        node[key] = incoming[key]
+                        updated += 1
+            if updated:
+                write_json(NODES_FILE, sort_all_nodes(current_nodes))
+                verified_node_wakeup.set()
+                changed += updated
     return changed
 
+
 def ip_enrichment_loop() -> None:
-    while True:
-        nodes_exist = bool(read_nodes())
-        if nodes_exist:
-            try:
-                enrich_stored_nodes()
-            except Exception as exc:
-                print(f"[IP 类型] 后台批量识别失败: {exc}", flush=True)
-                log_to_json("WARNING", "Main", f"后台批量识别 IP 类型失败: {exc}")
-        ip_enrichment_wakeup.wait(300 if nodes_exist else 5)
+    while not service_stopping.is_set():
         ip_enrichment_wakeup.clear()
+        try:
+            enrich_stored_nodes()
+        except Exception as exc:
+            log_to_json("WARNING", "Main", f"后台识别 IP 类型失败: {exc}")
+        if not service_stopping.is_set():
+            ip_enrichment_wakeup.wait(300)
+
 
 def apply_routing_filters(
     nodes: list[dict[str, Any]],
@@ -1701,23 +1775,19 @@ def apply_routing_filters(
         candidates = [n for n in candidates if n.get("id") in fav_ids]
 
     routing_ip_type = ui_cfg.get("routing_ip_type", "all")
-    if routing_ip_type == "residential":
-        candidates = [
-            n for n in candidates
-            if (
-                n.get("ip_type") in ("residential", "mobile")
-                and n.get("ip_type_confidence") in ("medium", "high")
-            )
-            or (include_unknown_ip_type and not n.get("ip_type"))
-        ]
-    elif routing_ip_type == "hosting":
-        candidates = [
-            n for n in candidates
-            if n.get("ip_type") == "hosting"
-            or (include_unknown_ip_type and not n.get("ip_type"))
-        ]
+    return [n for n in candidates if matches_routing_ip_type(n, routing_ip_type, include_unknown_ip_type)]
 
-    return candidates
+
+def matches_routing_ip_type(node: dict[str, Any], mode: str, include_unknown: bool = False) -> bool:
+    ip_type = node.get("ip_type")
+    if include_unknown and ip_type in (None, "", "unknown"):
+        return True
+    if mode == "residential":
+        return ip_type in {"residential", "mobile"} and node.get("ip_type_confidence") in {"medium", "high"}
+    if mode == "hosting":
+        return ip_type == "hosting"
+    return True
+
 
 def normalized_country_name(country: Any) -> str:
     value = str(country or "").strip()
@@ -1784,10 +1854,9 @@ def validate_node_allowed_by_routing(node: dict[str, Any], ui_cfg: dict[str, Any
             raise RuntimeError("当前处于仅用收藏模式，不能连接未收藏节点")
 
     routing_ip_type = ui_cfg.get("routing_ip_type", "all")
-    node_ip_type = node.get("ip_type")
-    if routing_ip_type == "residential" and node_ip_type not in ("residential", "mobile"):
-        raise RuntimeError("当前已锁定住宅 IP 出站，不能连接非住宅节点")
-    if routing_ip_type == "hosting" and node_ip_type != "hosting":
+    if not matches_routing_ip_type(node, routing_ip_type):
+        if routing_ip_type == "residential":
+            raise RuntimeError("当前已锁定住宅 IP 出站，需要中高置信度的住宅或移动节点")
         raise RuntimeError("当前已锁定机房 IP 出站，不能连接非机房节点")
 
 def enforce_active_node_allowed_by_routing(ui_cfg: dict[str, Any], reason: str = "路由规则已更新") -> str | None:
@@ -1808,28 +1877,13 @@ def enforce_active_node_allowed_by_routing(ui_cfg: dict[str, Any], reason: str =
         msg = f"{reason}，当前活动节点 {active_id} 不符合新规则，已断开连接: {exc}"
         print(f"[路由规则] {msg}", flush=True)
         log_to_json("WARNING", "Routing", msg)
-        stop_active_openvpn()
-        with lock:
-            nodes = read_nodes()
-            for item in nodes:
-                item["active"] = False
-            write_json(NODES_FILE, nodes)
-        set_state(
-            active_openvpn_node_id="",
-            active_node_latency="无活动连接",
-            proxy_ok=False,
-            proxy_ip="-",
-            proxy_latency_ms=0,
-            proxy_error=msg,
-            last_check_message=msg,
-        )
+        clear_active_connection_state(msg)
 
         if ui_cfg.get("connection_enabled", True) and ui_cfg.get("routing_mode") != "fixed_ip":
             threading.Thread(target=auto_switch_node, daemon=True).start()
         return msg
 
 def reconnect_fixed_node_if_needed(ui_cfg: dict[str, Any]) -> bool:
-    global is_connecting
     if ui_cfg.get("routing_mode") != "fixed_ip" or active_openvpn_running():
         return False
     target_id = current_fixed_node_id(ui_cfg)
@@ -1840,16 +1894,12 @@ def reconnect_fixed_node_if_needed(ui_cfg: dict[str, Any]) -> bool:
         return False
 
     print(f"[维护线程] 固定 IP 模式下 OpenVPN 未运行，正在重新拉起同一节点: {target_id}", flush=True)
-    previous_connecting = is_connecting
-    is_connecting = False
     try:
         connect_node(target_id)
         return active_openvpn_running()
     except Exception as e:
         print(f"[维护线程] 重新拉起固定节点 {target_id} 失败: {e}", flush=True)
         return False
-    finally:
-        is_connecting = previous_connecting
 
 active_test_indexes = set()
 test_indexes_lock = threading.Lock()
@@ -1871,73 +1921,10 @@ def test_config_path(node_id: str) -> Path:
     return CONFIG_DIR / f".test_{safe_id}_{uuid.uuid4().hex}.ovpn"
 
 def test_node_by_id(node_id: str) -> dict[str, Any]:
-    with lock:
-        nodes = read_nodes()
-        node = next((item for item in nodes if item.get("id") == node_id), None)
-        if not node:
-            raise ValueError(f"Node not found: {node_id}")
-        config_text = node.get("config_text") or ""
-        h = str(node.get("remote_host") or node.get("ip"))
-        p = parse_int(node.get("remote_port"))
-        fallback_ping = parse_int(node.get("ping"))
-
-    temp_path = test_config_path(node_id)
-    try:
-        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-        temp_path.write_text(config_text, encoding="utf-8")
-    except Exception as e:
-        raise RuntimeError(f"Failed to write temp config file: {e}")
-
-    latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
-    
-    idx = None
-    try:
-        idx = get_free_test_index()
-        ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=f"tun{idx}")
-    finally:
-        if idx is not None:
-            release_test_index(idx)
-        try:
-            if temp_path.exists():
-                temp_path.unlink()
-        except Exception:
-            pass
-
-    temp_node = {
-        "id": node_id,
-        "ip": h,
-        "remote_host": h,
-        "remote_port": p,
-        "owner": "",
-        "asn": "",
-        "as_name": "",
-        "location": "",
-        "ip_type": "",
-        "quality": "",
-    }
-    if ok:
-        vpn_utils.enrich_ip_info([temp_node])
-
-    with lock:
-        nodes = read_nodes()
-        node = next((item for item in nodes if item.get("id") == node_id), None)
-        if node:
-            node["latency_ms"] = latency
-            node["probe_status"] = "available" if ok else "unavailable"
-            node["probe_message"] = message
-            node["probed_at"] = time.time()
-            if ok:
-                for field in IP_ENRICHMENT_FIELDS:
-                    value = temp_node.get(field)
-                    if value not in (None, ""):
-                        node[field] = value
-            
-            sorted_nodes = sort_all_nodes(nodes)
-            write_json(NODES_FILE, sorted_nodes)
-            res = next((item for item in sorted_nodes if item.get("id") == node_id), node)
-            return res
-        else:
-            return {}
+    results = test_multiple_nodes([node_id])
+    if not results:
+        raise NodeNotReady("节点已移除、已连接或正在切换")
+    return next((node for node in read_nodes() if node.get("id") == node_id), results[0])
 
 def is_systemic_probe_failure(message: Any) -> bool:
     normalized = str(message or "").lower()
@@ -1953,133 +1940,103 @@ def is_systemic_probe_failure(message: Any) -> bool:
         )
     )
 
-def test_multiple_nodes(node_ids: list[str], target_available: int | None = None) -> list[dict[str, Any]]:
-    with lock:
-        nodes = read_nodes()
-        to_test = [n for n in nodes if n.get("id") in node_ids]
-        
-    def test_worker(args: tuple[int, dict[str, Any]]) -> dict[str, Any]:
-        idx, n_info = args
-        node_id = n_info["id"]
-        config_text = n_info.get("config_text") or ""
-        h = str(n_info.get("remote_host") or n_info.get("ip"))
-        p = parse_int(n_info.get("remote_port"))
-        fallback_ping = parse_int(n_info.get("ping"))
-        
-        temp_path = test_config_path(node_id)
-        try:
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            temp_path.write_text(config_text, encoding="utf-8")
-        except Exception as e:
-            return {
-                "id": node_id,
-                "latency_ms": 0,
-                "probe_status": "unavailable",
-                "probe_message": f"Failed to write configuration: {e}",
-                "probed_at": time.time(),
-            }
-            
-        latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
-        tun_idx = None
-        try:
-            tun_idx = get_free_test_index()
-            dev_name = f"tun{tun_idx}"
-            ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=dev_name)
-        finally:
-            if tun_idx is not None:
-                release_test_index(tun_idx)
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:
-                pass
-            
-        temp_node = {
+def probe_candidate(n_info: dict[str, Any]) -> dict[str, Any]:
+    node_id = n_info["id"]
+    config_text = n_info.get("config_text") or ""
+    h = str(n_info.get("remote_host") or n_info.get("ip"))
+    p = parse_int(n_info.get("remote_port"))
+
+    temp_path = test_config_path(node_id)
+    try:
+        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+        write_private_text(temp_path, config_text)
+    except Exception as e:
+        return {
             "id": node_id,
-            "ip": n_info.get("ip") or h,
-            "remote_host": h,
-            "remote_port": p,
-            "latency_ms": latency,
-            "probe_status": "available" if ok else "unavailable",
-            "probe_message": message,
+            "latency_ms": 0,
+            "probe_status": "unavailable",
+            "probe_message": f"Failed to write configuration: {e}",
             "probed_at": time.time(),
         }
-        return temp_node
 
-    updated_nodes_map: dict[str, dict[str, Any]] = {}
-    available_count = 0
-    systemic_failure = ""
-    max_workers = min(NODE_PROBE_WORKERS, max(1, len(to_test)))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        for batch_start in range(0, len(to_test), max_workers):
-            if systemic_failure or (target_available is not None and available_count >= target_available):
+    latency = vpn_utils.ping_latency_ms(h, p)
+    tun_idx = None
+    try:
+        tun_idx = get_free_test_index()
+        dev_name = f"tun{tun_idx}"
+        ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=dev_name)
+    finally:
+        if tun_idx is not None:
+            release_test_index(tun_idx)
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except Exception:
+            pass
+
+    return {
+        "id": node_id,
+        "ip": n_info.get("ip") or h,
+        "remote_host": h,
+        "remote_port": p,
+        "latency_ms": latency,
+        "probe_status": "available" if ok else "unavailable",
+        "probe_message": message,
+        "probed_at": time.time(),
+    }
+
+def test_multiple_nodes(node_ids: list[str], *, workers: int | None = None) -> list[dict[str, Any]]:
+    # Only mark a row as testing when a worker is actually available for it.
+    remaining = iter(dict.fromkeys(node_ids))
+    results: list[dict[str, Any]] = []
+    system_error = ""
+    worker_count = workers or NODE_PROBE_WORKERS
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+        pending: dict[concurrent.futures.Future, str] = {}
+        while True:
+            if not system_error and not service_stopping.is_set():
+                with lock:
+                    nodes = read_nodes()
+                    by_id = {n["id"]: n for n in nodes}
+                    batch = []
+                    while len(pending) + len(batch) < worker_count:
+                        nid = next(remaining, None)
+                        if nid is None:
+                            break
+                        node = by_id.get(nid)
+                        if node is None or nid == connecting_node_id or (nid == active_openvpn_node_id and active_openvpn_running()):
+                            continue
+                        node.update(probe_status="testing", probe_message="正在检测节点连通性…", active=False)
+                        batch.append(node)
+                    if batch:
+                        write_json(NODES_FILE, sort_all_nodes(nodes))
+                for node in batch:
+                    pending[pool.submit(probe_candidate, node)] = node["id"]
+            if not pending:
                 break
-
-            batch = to_test[batch_start : batch_start + max_workers]
-            batch_ids = {str(n.get("id") or "") for n in batch}
-            with lock:
-                current_nodes = read_nodes()
-                now = time.time()
-                for current in current_nodes:
-                    if current.get("id") in batch_ids and not current.get("active"):
-                        current["probe_status"] = "testing"
-                        current["probe_message"] = "正在检测节点连通性..."
-                        current["probed_at"] = now
-                write_json(NODES_FILE, sort_all_nodes(current_nodes))
-
-            futures = {
-                executor.submit(test_worker, (batch_start + idx, node)): node["id"]
-                for idx, node in enumerate(batch)
-            }
-            for future in concurrent.futures.as_completed(futures):
-                nid = futures[future]
+            finished, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in finished:
+                nid = pending.pop(future)
                 try:
                     result = future.result()
                 except Exception as exc:
-                    result = {
-                        "id": nid,
-                        "probe_status": "unavailable",
-                        "probe_message": f"Test exception: {exc}",
-                        "latency_ms": 0,
-                    }
-                updated_nodes_map[nid] = result
-                if result.get("probe_status") == "available":
-                    available_count += 1
+                    result = dict(id=nid, probe_status="unavailable", probe_message=str(exc), latency_ms=0)
+                result["probed_at"] = time.time()
                 if is_systemic_probe_failure(result.get("probe_message")):
-                    systemic_failure = str(result.get("probe_message") or "")
+                    system_error = result["probe_message"]
                 with lock:
-                    current_nodes = read_nodes()
-                    for current in current_nodes:
-                        if current.get("id") == nid:
-                            current.update(result)
-                            break
-                    write_json(NODES_FILE, sort_all_nodes(current_nodes))
+                    nodes = read_nodes()
+                    current = next((n for n in nodes if n["id"] == nid), None)
+                    if current is not None and nid != connecting_node_id and not (nid == active_openvpn_node_id and active_openvpn_running()):
+                        current.update(result)
+                        write_json(NODES_FILE, sort_all_nodes(nodes))
+                results.append(result)
+                if result["probe_status"] == "available":
+                    verified_node_wakeup.set()
+    if system_error:
+        log_to_json("ERROR", "VPN", f"系统级 OpenVPN 故障，已暂停本轮检测：{system_error}")
+    return results
 
-            if systemic_failure:
-                message = f"检测到系统级 OpenVPN 故障，已停止剩余节点探测: {systemic_failure}"
-                print(f"[节点检测] {message}", flush=True)
-                log_to_json("ERROR", "VPN", message)
-                set_state(last_check_message=message)
-                break
-                
-    # 批量查询并丰富可用节点的地理及 ISP 信息，防止并发时被定位 API 接口限流
-    successful_nodes = [res for res in updated_nodes_map.values() if res.get("probe_status") == "available"]
-    if successful_nodes:
-        try:
-            vpn_utils.enrich_ip_info(successful_nodes)
-        except Exception as ee:
-            print(f"[test_multiple_nodes] 批量富化 IP 失败: {ee}", flush=True)
-
-    with lock:
-        current_nodes = read_nodes()
-        for n in current_nodes:
-            nid = n.get("id")
-            if nid in updated_nodes_map:
-                n.update(updated_nodes_map[nid])
-        sorted_nodes = sort_all_nodes(current_nodes)
-        write_json(NODES_FILE, sorted_nodes)
-        
-    return list(updated_nodes_map.values())
 
 def cancel_background_refill() -> None:
     background_refill_cancel_event.set()
@@ -2169,13 +2126,7 @@ def auto_switch_node(attempt: int = 0) -> None:
             msg = f"没有可用的【{target_country}】备选节点，已断开连接，将在后台持续尝试获取新节点..."
         print(f"[自动切换] {msg}", flush=True)
         log_to_json("WARNING", "VPN", msg)
-        stop_active_openvpn()
-        with lock:
-            nodes = read_nodes()
-            for item in nodes:
-                item["active"] = False
-            write_json(NODES_FILE, nodes)
-        set_state(active_openvpn_node_id="", last_check_message=msg)
+        clear_active_connection_state(msg)
         if schedule_background_refill():
             log_to_json("INFO", "Main", "已启动唯一后台节点补齐任务")
 
@@ -2195,7 +2146,7 @@ def recover_after_manual_connect_failure(previous_node_id: str) -> None:
     if ui_cfg.get("connection_enabled", True) and ui_cfg.get("routing_mode") != "fixed_ip":
         auto_switch_node()
 
-def connect_node(node_id: str) -> str:
+def connect_node(node_id: str, *, automatic: bool = False) -> str:
     global active_openvpn_process, active_openvpn_node_id
     global last_active_ping_time, last_active_latency
     global consecutive_proxy_failures, last_proxy_failure_node_id
@@ -2203,43 +2154,44 @@ def connect_node(node_id: str) -> str:
     if not node_id:
         raise ValueError("Node id is required")
 
-    token, cancel_event = begin_connection_attempt()
+    with lock:
+        node = next((item for item in read_nodes() if item.get("id") == node_id), None)
+        if not node or node.get("probe_status") != "available":
+            raise NodeNotReady("该节点还没有通过检测，请选择已可用的节点")
+        ui_cfg = load_ui_config()
+        if automatic and (not ui_cfg.get("connection_enabled", True) or active_openvpn_running()):
+            raise ConnectionCancelled("连接状态已改变")
+        if automatic and ui_cfg.get("routing_mode") == "fixed_ip" and ui_cfg.get("fixed_node_id") != node_id:
+            raise ConnectionCancelled("固定节点已改变")
+        validate_node_allowed_by_routing(node, ui_cfg)
+        token, cancel_event = begin_connection_attempt(node_id)
     stopped_existing = False
     previous_node_id = ""
     try:
         set_state(
             is_connecting=True,
             pending_node_id=node_id,
-            tunnel_ready=False,
-            proxy_ready=False,
-            proxy_ok=False,
             active_node_latency="正在连接",
             last_check_message=f"正在初始化连接配置: {node_id}",
         )
         log_to_json("INFO", "VPN", f"开始连接节点: {node_id}")
 
-        nodes = read_nodes()
-        node = next((item for item in nodes if item.get("id") == node_id), None)
-        if not node:
-            raise ValueError(f"Node not found: {node_id}")
-
-        with lock:
-            if active_openvpn_running():
-                previous_node_id = active_openvpn_node_id
-        
-        ui_cfg = load_ui_config()
-        validate_node_allowed_by_routing(node, ui_cfg)
-        ui_cfg["connection_enabled"] = True
         auth_file = DATA_DIR / "ui_auth.json"
         with lock:
-            DATA_DIR.mkdir(exist_ok=True, parents=True)
-            write_json(auth_file, ui_cfg)
+            if not connection_attempt_is_current(token, cancel_event):
+                raise ConnectionCancelled("连接操作已取消")
+            if active_openvpn_running():
+                previous_node_id = active_openvpn_node_id
+            if not automatic:
+                ui_cfg = load_ui_config()
+                ui_cfg["connection_enabled"] = True
+                write_json(auth_file, ui_cfg)
 
         set_state(active_node_latency="写入配置", last_check_message="正在写入 OpenVPN 节点配置文件...")
         config_path = Path(node["config_file"])
         try:
             CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            config_path.write_text(node.get("config_text") or "", encoding="utf-8")
+            write_private_text(config_path, node.get("config_text") or "")
         except Exception as e:
             raise RuntimeError(f"Failed to write configuration: {e}")
 
@@ -2285,6 +2237,7 @@ def connect_node(node_id: str) -> str:
         set_state(active_node_latency="清理连接", last_check_message="目标节点可用，正在关闭旧的 VPN 连接及网卡...")
         stop_active_openvpn()
         stopped_existing = True
+        set_state(tunnel_ready=False, proxy_ready=False, proxy_ok=False)
 
         set_state(active_node_latency="启动核心", last_check_message="正在启动 OpenVPN Core 核心服务并建立连接...")
         ok, message, process = run_openvpn_until_ready(
@@ -2303,11 +2256,13 @@ def connect_node(node_id: str) -> str:
                     config_path.unlink()
             except Exception:
                 pass
-            node["probe_status"] = "unavailable"
-            node["probe_message"] = message
-            for item in nodes:
-                item["active"] = False
-            write_json(NODES_FILE, sort_all_nodes(nodes))
+            with lock:
+                current_nodes = read_nodes()
+                for item in current_nodes:
+                    item["active"] = False
+                    if item.get("id") == node_id:
+                        item.update(probe_status="unavailable", probe_message=message)
+                write_json(NODES_FILE, sort_all_nodes(current_nodes))
             log_to_json("ERROR", "VPN", f"连接节点 {node_id} 失败: {message}")
             print(f"[连接核心失败] 无法与 VPN 节点 {node_id} 建立隧道连接！详情: {message}", flush=True)
             raise RuntimeError(message)
@@ -2321,7 +2276,10 @@ def connect_node(node_id: str) -> str:
         set_state(tunnel_ready=True, proxy_ready=False)
         
         set_state(active_node_latency="配置路由", last_check_message="正在配置策略路由规则与流量转发...")
-        routing_ready = setup_policy_routing("tun0")
+        with policy_routing_lock:
+            if not connection_attempt_is_current(token, cancel_event):
+                raise ConnectionCancelled("连接操作已取消")
+            routing_ready = setup_policy_routing("tun0")
         if not connection_attempt_is_current(token, cancel_event):
             raise ConnectionCancelled("连接操作已取消")
         
@@ -2332,8 +2290,7 @@ def connect_node(node_id: str) -> str:
         try:
             ip = node.get("ip") or node.get("remote_host")
             port = parse_int(node.get("remote_port"))
-            fallback = parse_int(node.get("ping"))
-            latency = vpn_utils.ping_latency_ms(ip, port, fallback)
+            latency = vpn_utils.ping_latency_ms(ip, port)
             if latency > 0:
                 last_active_latency = latency
         except Exception:
@@ -2347,16 +2304,16 @@ def connect_node(node_id: str) -> str:
             route_note = "；策略路由配置失败" if not routing_ready else ""
             raise RuntimeError(f"VPN 隧道已建立但代理出口不可用{route_note}: {res.get('error', '未知错误')}")
 
-        latest_ui_cfg = load_ui_config()
-        validate_node_allowed_by_routing(node, latest_ui_cfg)
-        latest_ui_cfg["connection_enabled"] = True
-        if latest_ui_cfg.get("routing_mode") == "fixed_ip":
-            latest_ui_cfg["fixed_node_id"] = node_id
-
         latency_str = f"{last_active_latency} ms" if last_active_latency > 0 else "检测超时"
         with lock:
             if not connection_attempt_is_current(token, cancel_event):
                 raise ConnectionCancelled("连接操作已取消")
+            latest_ui_cfg = load_ui_config()
+            validate_node_allowed_by_routing(node, latest_ui_cfg)
+            if not latest_ui_cfg.get("connection_enabled", True):
+                raise ConnectionCancelled("连接已停用")
+            if latest_ui_cfg.get("routing_mode") == "fixed_ip":
+                latest_ui_cfg["fixed_node_id"] = node_id
             current_nodes = read_nodes()
             for item in current_nodes:
                 item["active"] = item.get("id") == node_id
@@ -2407,268 +2364,159 @@ def connect_node(node_id: str) -> str:
         finish_connection_attempt(token, cancel_event)
         set_state(pending_node_id="")
 
-def maintain_valid_nodes(force: bool = False) -> str:
-    global active_openvpn_process, active_openvpn_node_id, is_connecting
+def reset_cached_probe_results() -> str:
+    """Remember a useful first candidate, but never advertise yesterday's result as live."""
+    with lock:
+        nodes = read_nodes()
+        if not nodes:
+            return ""
+        preferred = min(nodes, key=lambda n: (not n.get("active"), n.get("probe_status") != "available", probe_priority_key(n)))
+        for node in nodes:
+            node.update(active=False, probe_status="not_checked", probed_at=0, latency_ms=0, probe_message="")
+        write_json(NODES_FILE, sort_all_nodes(nodes))
+        return preferred["id"]
+
+
+def start_bootstrap_probe(preferred: str) -> tuple[str, threading.Thread | None]:
+    cfg = load_ui_config()
+    if not cfg.get("connection_enabled", True):
+        return "", None
+    nodes = read_nodes()
+    if not nodes:
+        for path in (API_CACHE_FILE, BUNDLED_SNAPSHOT_FILE):
+            try:
+                nodes = rows_to_candidates(parse_vpngate_rows(read_snapshot_file(path)), load_blacklist())
+            except (OSError, ValueError):
+                continue
+            if nodes:
+                break
+    nodes = filter_candidates_by_discovery_countries(nodes, cfg.get("discovery_countries"))
+    nodes = apply_routing_filters(nodes, cfg, include_unknown_ip_type=True)
+    if cfg.get("routing_mode") == "fixed_ip":
+        nodes = [n for n in nodes if n["id"] == cfg.get("fixed_node_id")]
+    if not nodes:
+        return "", None
+    node = min(nodes, key=lambda n: (n["id"] != preferred, probe_priority_key(n)))
+    with lock:
+        stored = read_nodes()
+        if not any(n["id"] == node["id"] for n in stored):
+            write_json(NODES_FILE, sort_all_nodes([*stored, node]))
+    worker = threading.Thread(target=test_multiple_nodes, args=([node["id"]],), name="first-node-probe", daemon=True)
+    worker.start()
+    return node["id"], worker
+
+
+def connect_first_verified() -> None:
+    tried: set[str] = set()
+    while not service_stopping.is_set():
+        with lock:
+            cfg = load_ui_config()
+            if not cfg.get("connection_enabled", True) or active_openvpn_running() or is_connecting:
+                return
+            ready = [n for n in read_nodes() if n.get("probe_status") == "available" and n["id"] not in tried]
+            ready = apply_routing_filters(ready, cfg)
+            if cfg.get("routing_mode") == "fixed_ip":
+                ready = [n for n in ready if n["id"] == cfg.get("fixed_node_id")]
+            if not ready:
+                return
+            nid = min(ready, key=lambda n: (parse_int(n.get("latency_ms")) or 999999, n["id"]))["id"]
+        tried.add(nid)
+        try:
+            connect_node(nid, automatic=True)
+            return
+        except ConnectionCancelled:
+            return
+        except Exception as exc:
+            log_to_json("WARNING", "VPN", f"自动连接 {nid} 失败：{exc}")
+
+
+def first_connection_loop() -> None:
+    while not service_stopping.is_set():
+        verified_node_wakeup.wait()
+        verified_node_wakeup.clear()
+        try:
+            connect_first_verified()
+        except Exception as exc:
+            log_to_json("ERROR", "VPN", f"自动连接失败：{exc}")
+
+
+def maintain_valid_nodes(force: bool = False, *, startup_preference: str | None = None) -> str:
     ensure_dirs()
     if not maintenance_lock.acquire(blocking=False):
-        msg = "节点维护任务正在运行，请稍后再试"
-        set_state(last_check_message=msg)
-        return msg
-    with lock:
-        if is_connecting:
-            maintenance_lock.release()
-            msg = "当前已有连接或节点测试任务正在运行，请稍后再试"
-            set_state(last_check_message=msg)
-            return msg
-        is_connecting = True
+        return "节点维护任务正在运行"
+    seed_id, seed_thread = "", None
     try:
-        # A forced refresh must not tear down a healthy tunnel. It only forces
-        # the node-pool maintenance path below.
-        if not active_openvpn_running():
-            ui_cfg = load_ui_config()
-            routing_mode = ui_cfg.get("routing_mode", "auto")
-            connection_enabled = ui_cfg.get("connection_enabled", True)
-            if connection_enabled:
-                if routing_mode == "fixed_ip":
-                    reconnect_fixed_node_if_needed(ui_cfg)
-                else:
-                    has_active_id = False
-                    with lock:
-                        if active_openvpn_node_id:
-                            has_active_id = True
-                            stop_active_openvpn()
-                    if has_active_id:
-                        print("[维护线程] 检测到当前 OpenVPN 进程已意外退出，准备自动切换节点", flush=True)
-                        is_connecting = False
-                        auto_switch_node()
-                        is_connecting = True
-
+        set_state(scan_phase="fetching", scan_message="正在获取订阅节点")
+        if startup_preference is not None:
+            seed_id, seed_thread = start_bootstrap_probe(startup_preference)
         try:
-            set_state(is_connecting=True, last_check_message="正在拉取最新的免费 VPN 节点列表...")
             candidates = fetch_candidates()
         except Exception as exc:
-            vpn_utils.check_and_fix_dns()
-            diag_msg = str(exc)
-            if not any(token in diag_msg for token in ["[ERR_", "错误代码"]):
-                err_code, raw_diag = vpn_utils.diagnose_api_failure(API_URL)
-                diag_msg = f"[错误代码 {err_code}] 获取节点失败: {exc} | 诊断结果: {raw_diag}"
-            set_state(last_fetch_at=time.time(), last_fetch_status="error", last_fetch_message=diag_msg)
-            candidates = []
-
+            set_state(last_fetch_at=time.time(), last_fetch_status="error", last_fetch_message=str(exc),
+                      scan_phase="error", scan_message=f"订阅获取失败：{exc}")
+            return "没有拉取到新节点"
         if not candidates:
+            set_state(scan_phase="empty", scan_message="当前订阅范围没有候选节点")
             return "没有拉取到新节点"
 
         with lock:
-            current_nodes = read_nodes()
-            current_by_id = {
-                str(n.get("id")): n
-                for n in current_nodes
-                if n.get("id")
-            }
-            active_node = None
-            if active_openvpn_node_id:
-                active_node = next((n for n in current_nodes if n.get("id") == active_openvpn_node_id), None)
-                
-            merged: list[dict[str, Any]] = []
-            seen_ids: set[str] = set()
-            
-            if active_node:
-                merged.append(active_node)
-                seen_ids.add(active_node["id"])
-                
-            for cand in candidates:
-                if cand["id"] not in seen_ids:
-                    previous = current_by_id.get(str(cand["id"]))
-                    if previous:
-                        for key in [
-                            "probe_status",
-                            "probe_message",
-                            "latency_ms",
-                            "probed_at",
-                            "owner",
-                            "asn",
-                            "as_name",
-                            "location",
-                            "ip_type",
-                            "quality",
-                            "is_proxy",
-                            "is_hosting",
-                            "is_mobile",
-                            "ip_type_reason",
-                        ]:
-                            if previous.get(key) not in (None, ""):
-                                cand[key] = previous.get(key)
-                    merged.append(cand)
-                    seen_ids.add(cand["id"])
-                    
-            if len(merged) > 1000:
-                merged = merged[:1000]
-                
-            for n in merged:
-                config_path = Path(n["config_file"])
-                if not config_path.exists():
-                    try:
-                        config_path.write_text(n["config_text"], encoding="utf-8")
-                    except Exception:
-                        pass
-                        
-            write_json(NODES_FILE, merged)
-            ip_enrichment_wakeup.set()
-
-        initial_tested_ids: set[str] = set()
-        fast_results: list[dict[str, Any]] = []
-        systemic_probe_failure = ""
-        ui_cfg = load_ui_config()
-        should_fast_connect = (
-            ui_cfg.get("connection_enabled", True)
-            and ui_cfg.get("routing_mode", "auto") != "fixed_ip"
-            and not active_openvpn_running()
-        )
-        if should_fast_connect:
-            with lock:
-                current_nodes = read_nodes()
-                fast_candidates = [
-                    n for n in current_nodes
-                    if not n.get("active") and n.get("probe_status") != "unavailable"
-                ]
-                fast_candidates = apply_routing_filters(fast_candidates, ui_cfg, include_unknown_ip_type=True)
-                fast_candidates.sort(key=probe_priority_key)
-                fast_test_ids = [
-                    n["id"] for n in fast_candidates
-                    if n.get("id")
-                ][:INITIAL_CONNECT_TEST_LIMIT]
-
-            if fast_test_ids:
-                msg = f"首次快速连接模式：优先测试 {len(fast_test_ids)} 个高优先级节点，发现可用节点后立即连接"
-                print(f"[快速首连] {msg}", flush=True)
-                log_to_json("INFO", "Main", msg)
-                set_state(is_connecting=True, last_check_message=msg)
-                fast_results = test_multiple_nodes(fast_test_ids, target_available=TARGET_VALID_NODES)
-                systemic_probe_failure = next(
-                    (
-                        str(result.get("probe_message") or "")
-                        for result in fast_results
-                        if is_systemic_probe_failure(result.get("probe_message"))
-                    ),
-                    "",
-                )
-                initial_tested_ids = {
-                    str(result.get("id") or "")
-                    for result in fast_results
-                    if result.get("id")
-                }
-
-                with lock:
-                    fast_nodes = read_nodes()
-                    available_candidates = [
-                        n for n in fast_nodes
-                        if n.get("probe_status") == "available" and not n.get("active")
-                    ]
-                    available_candidates = apply_routing_filters(available_candidates, ui_cfg)
-
-                if available_candidates:
-                    is_connecting = False
-                    set_state(is_connecting=False, last_check_message="快速首连已找到可用节点，正在建立连接...")
-                    auto_switch_node()
-                    if active_openvpn_running():
-                        valid_nodes_count = len([n for n in read_nodes() if n.get("probe_status") == "available"])
-                        message = f"Fetched {len(candidates)} nodes. Fast-tested {len(fast_results)} nodes and connected."
-                        set_state(
-                            last_check_at=time.time(),
-                            last_check_message=message,
-                            active_openvpn_node_id=active_openvpn_node_id,
-                            valid_nodes=valid_nodes_count,
-                        )
-                        return message
-                    is_connecting = True
-
-        tested_results: list[dict[str, Any]] = []
-        if systemic_probe_failure:
-            msg = f"已跳过本轮剩余节点检测，系统级故障需要先处理: {systemic_probe_failure}"
-            print(f"[周期检测] {msg}", flush=True)
-            log_to_json("ERROR", "VPN", msg)
-            set_state(last_check_message=msg)
-        else:
-            # Test remaining non-active nodes from the list
-            with lock:
-                current_nodes = read_nodes()
-                to_test = [
-                    n for n in current_nodes
-                    if not n.get("active") and n.get("id") not in initial_tested_ids
-                ]
-                to_test = apply_routing_filters(to_test, ui_cfg, include_unknown_ip_type=True)
-                to_test.sort(key=probe_priority_key)
-                to_test_ids = [n["id"] for n in to_test]
-
-            msg = f"开始对列表中所有候选节点进行周期连通性与延迟测试，待检测节点共 {len(to_test_ids)} 个"
-            print(f"[周期检测] {msg}", flush=True)
-            log_to_json("INFO", "Main", msg)
-
-            set_state(is_connecting=True, last_check_message="正在并发检测所有节点可用性...")
-            tested_results = test_multiple_nodes(to_test_ids, target_available=TARGET_VALID_NODES)
-        is_connecting = False
-        
+            previous = {n["id"]: n for n in read_nodes()}
+            # A connection or the independent bootstrap probe may finish while the feed is loading.
+            live_id = active_openvpn_node_id if active_openvpn_running() else ""
+            protected = {live_id, connecting_node_id, seed_id} - {""}
+            merged = {nid: previous[nid] for nid in protected if nid in previous}
+            for node in candidates:
+                nid = node["id"]
+                if nid in merged:
+                    continue
+                old = previous.get(nid, {})
+                for field in IP_ENRICHMENT_FIELDS:
+                    if old.get(field) not in (None, ""):
+                        node[field] = old[field]
+                node.update(active=False, probe_status="not_checked", probe_message="", probed_at=0, latency_ms=0)
+                merged[nid] = node
+            write_json(NODES_FILE, sort_all_nodes(list(merged.values())))
+            queue = sorted((n for nid, n in merged.items() if nid not in protected),
+                           key=lambda n: (previous.get(n["id"], {}).get("probe_status") != "available", probe_priority_key(n)))
+            set_state(scan_phase="testing", scan_message="正在后台逐个检测节点")
+        ip_enrichment_wakeup.set()
+        if seed_thread and NODE_PROBE_WORKERS == 1:
+            seed_thread.join()
+        results = test_multiple_nodes([n["id"] for n in queue],
+                                      workers=max(1, NODE_PROBE_WORKERS - 1) if seed_thread and seed_thread.is_alive() else NODE_PROBE_WORKERS)
+        if seed_thread:
+            seed_thread.join()
         with lock:
-            merged = read_nodes()
-            
-            # Identify available, unavailable, and active nodes
-            available_nodes = [n["id"] for n in merged if n.get("probe_status") == "available"]
-            unavailable_nodes = [n["id"] for n in merged if n.get("probe_status") == "unavailable"]
-            active_node = next((n["id"] for n in merged if n.get("active")), "无")
-            
-            status_report = (
-                f"周期节点检测完成。实时同步状态: 获取到候选节点共 {len(merged)} 个。 "
-                f"其中【可用节点】{len(available_nodes)} 个: {available_nodes[:15]}...; "
-                f"【不可用节点】{len(unavailable_nodes)} 个; "
-                f"当前【正在正常运行的活动连接节点】为: {active_node}。"
-            )
-            print(f"[周期检测] {status_report}", flush=True)
-            log_to_json("INFO", "Main", status_report)
-            
-            if active_node != "无" and not active_openvpn_running():
-                warn_msg = f"[诊断警告] 活动节点 {active_node} 被标记为活动状态，但 OpenVPN 进程实际并未正常运行！"
-                print(warn_msg, flush=True)
-                log_to_json("WARNING", "Main", warn_msg)
-            
-            if not active_openvpn_running():
-                ui_cfg = load_ui_config()
-                connection_enabled = ui_cfg.get("connection_enabled", True)
-                if connection_enabled:
-                    routing_mode = ui_cfg.get("routing_mode", "auto")
-                    
-                    if routing_mode != "fixed_ip":
-                        available_candidates = [n for n in merged if n.get("probe_status") == "available"]
-                        available_candidates = apply_routing_filters(available_candidates, ui_cfg)
-                        
-                        if available_candidates:
-                            auto_switch_node()
-
-        valid_nodes_count = len([n for n in merged if n.get("probe_status") == "available"])
-        total_tested = len(fast_results) + len(tested_results)
-        message = f"Fetched {len(candidates)} nodes. Tested {total_tested} prioritized non-active nodes."
-        set_state(
-            last_check_at=time.time(),
-            last_check_message=message,
-            active_openvpn_node_id=active_openvpn_node_id,
-            valid_nodes=valid_nodes_count,
-        )
+            rows = read_nodes()
+            available = sum(n.get("probe_status") == "available" for n in rows)
+            checked = sum(n.get("probe_status") in ("available", "unavailable") for n in rows)
+            problem = next((r["probe_message"] for r in results if is_systemic_probe_failure(r.get("probe_message"))), "")
+            message = f"已检测 {checked}/{len(rows)} 个节点，{available} 个可用"
+            if problem:
+                message += f"。检测已暂停：{problem}"
+            set_state(last_check_at=time.time(), last_check_message=message, valid_nodes=available,
+                      scan_phase="paused" if problem else "complete", scan_message=message)
+        verified_node_wakeup.set()
         return message
-    except Exception as e:
-        raise e
     finally:
-        is_connecting = False
+        if seed_thread and seed_thread.is_alive():
+            seed_thread.join()
         maintenance_lock.release()
+        notify_node_changes()
 
-
-def collector_loop() -> None:
+def collector_loop(startup_preference: str = "") -> None:
     global last_collector_heartbeat
-    while True:
+    preference = startup_preference
+    kill_existing_openvpn_processes()
+    cleanup_stale_configs()
+    while not service_stopping.is_set():
         last_collector_heartbeat = time.time()
         success = False
         try:
             print("[守护线程] 开始执行节点拉取与可用性检测周期任务...", flush=True)
             log_to_json("INFO", "Main", "开始执行节点拉取与可用性检测周期任务...")
-            res = maintain_valid_nodes(force=False)
+            res = maintain_valid_nodes(startup_preference=preference)
+            preference = None
             if "没有拉取到新节点" not in res:
                 success = True
             log_to_json("INFO", "Main", f"周期同步与检测任务完成，结果: {res}")
@@ -2678,18 +2526,21 @@ def collector_loop() -> None:
             log_to_json("ERROR", "Main", err_msg)
             set_state(last_check_at=time.time(), last_check_message=f"check error: {exc}")
             
-        if not active_openvpn_running() and not success:
-            sleep_time = 30
+        if not success:
+            sleep_time = min(CHECK_INTERVAL_SECONDS, 30)
+        elif not active_openvpn_running() and not get_state().get("valid_nodes"):
+            sleep_time = min(CHECK_INTERVAL_SECONDS, 120)
         else:
             sleep_time = CHECK_INTERVAL_SECONDS
             
-        time.sleep(sleep_time)
+        service_stopping.wait(sleep_time)
 
 LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" href="data:,">
   <title>AimiliVPN - 安全登录</title>
   <style>
     :root {
@@ -2965,6 +2816,7 @@ INDEX_HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:,">
   <title>AimiliVPN 节点池管理系统</title>
   <style>
     :root {
@@ -3001,329 +2853,59 @@ INDEX_HTML = r"""<!doctype html>
       -webkit-font-smoothing: antialiased;
     }
 
-    header {
-      padding: 16px 32px;
-      background: rgba(11, 15, 25, 0.97);
-      border-bottom: 1px solid var(--border-color);
-      display: flex;
-      justify-content: space-between;
-      gap: 16px;
-      align-items: center;
-      position: sticky;
-      top: 0;
-      z-index: 100;
+    [hidden] { display: none !important; }
+    body { background-image: none; }
+    button, select, input { font: inherit; }
+    button, .panel-control {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      min-height: 36px; padding: 0 12px; box-sizing: border-box; border-radius: 7px;
+      border: 1px solid var(--border-color); background: #1a2435; color: var(--text-primary);
+      font-size: 13px; font-weight: 600; cursor: pointer;
     }
-
-    .brand {
-      display: flex;
-      flex-direction: column;
+    button:hover:not(:disabled), .panel-control:hover { background: #27344b; }
+    button:disabled { color: #909bad; cursor: not-allowed; }
+    :is(button, summary, a, select, input):focus-visible { outline: 2px solid #a5b4fc; outline-offset: 2px; }
+    .btn-primary { background: #494dc1; color: white; }
+    .btn-primary:hover:not(:disabled) { background: #555acc; }
+    header { background: #101621; border-bottom: 1px solid var(--border-color); }
+    .topbar, main { max-width: 1120px; margin: 0 auto; padding-inline: clamp(12px, 3.5vw, 40px); }
+    .topbar { position: relative; z-index: 2; height: 64px; display: flex; align-items: center; justify-content: space-between; }
+    .brand { display: flex; gap: 10px; align-items: center; }
+    h1 { font-size: 20px; margin: 0; letter-spacing: -.02em; }
+    .brand svg { width: 24px; color: #a5b4fc; }
+    .brand span { padding-left: 12px; border-left: 1px solid #384354; font-size: 13px; color: #b1bbca; }
+    main { padding-block: 24px 40px; }
+    h2 { font-size: 20px; margin: 0; }
+    .connection, .node-panel { background: #141c29; border: 1px solid var(--border-color); border-radius: 12px; }
+    .connection {
+      display: grid; grid-template-columns: minmax(140px, .9fr) minmax(150px, 1.1fr) minmax(190px, 1.2fr) auto;
+      align-items: center; gap: 12px 24px; padding: 20px 24px; margin-bottom: 20px;
     }
-
-    h1 {
-      font-size: 20px;
-      font-weight: 700;
-      margin: 0;
-      background: linear-gradient(135deg, #a5b4fc 0%, #6366f1 100%);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      letter-spacing: -0.5px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .status {
-      font-size: 13px;
-      color: var(--text-secondary);
-      margin-top: 4px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .status-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--success);
-      box-shadow: 0 0 10px var(--success);
-      display: inline-block;
-    }
-
-    .btn-group {
-      display: flex;
-      gap: 12px;
-    }
-
-    button, .btn-telegram {
-      height: 38px;
-      border: 1px solid var(--border-color);
-      border-radius: 8px;
-      padding: 0 16px;
-      font-weight: 600;
-      font-size: 13px;
-      cursor: pointer;
-      transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      background: rgba(255, 255, 255, 0.04);
-      color: var(--text-primary);
-      white-space: nowrap;
-      text-decoration: none;
-      box-sizing: border-box;
-    }
-
-    button:hover {
-      background: rgba(255, 255, 255, 0.08);
-      border-color: rgba(255, 255, 255, 0.15);
-      transform: translateY(-1px);
-    }
-
-    .btn-telegram {
-      background: rgba(43, 162, 223, 0.15);
-      border: 1px solid rgba(43, 162, 223, 0.3);
-      color: #2ba2df;
-    }
-
-    .btn-telegram:hover {
-      background: rgba(43, 162, 223, 0.25);
-      border-color: rgba(43, 162, 223, 0.5);
-      color: #2ba2df;
-      transform: translateY(-1px);
-    }
-
-    .btn-primary {
-      background: var(--primary-gradient);
-      color: white;
-      border: none;
-      box-shadow: 0 4px 12px rgba(99, 102, 241, 0.2);
-    }
-
-    .btn-primary:hover {
-      background: var(--primary-hover);
-      box-shadow: 0 6px 16px rgba(99, 102, 241, 0.35);
-    }
-
-    .btn-danger {
-      background: var(--danger-gradient);
-      color: white;
-      border: none;
-      box-shadow: 0 4px 12px rgba(244, 63, 94, 0.2);
-    }
-
-    .btn-danger:hover {
-      opacity: 0.95;
-      box-shadow: 0 6px 16px rgba(244, 63, 94, 0.35);
-    }
-
-    button:disabled {
-      opacity: 0.4;
-      cursor: not-allowed;
-      transform: none !important;
-      box-shadow: none !important;
-    }
-
-    main {
-      padding: 24px 32px;
-      max-width: 1400px;
-      margin: 0 auto;
-    }
-
-    .active-card {
-      background: linear-gradient(135deg, rgba(99, 102, 241, 0.12) 0%, rgba(79, 70, 229, 0.04) 100%);
-      border: 1px solid rgba(99, 102, 241, 0.25);
-      border-radius: 16px;
-      padding: 24px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 24px;
-      box-shadow: 0 8px 32px rgba(99, 102, 241, 0.12);
-      transition: all 0.3s ease;
-      width: 100%;
-      box-sizing: border-box;
-    }
-    
-    .active-card-info {
-      display: flex;
-      align-items: center;
-      gap: 20px;
-      flex-wrap: wrap;
-    }
-    
-    .active-card-details {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    
-    .active-card-title {
-      font-size: 14px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 1px;
-      color: #a5b4fc;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    
-    .active-card-value {
-      font-size: 24px;
-      font-weight: 700;
-      color: var(--text-primary);
-    }
-    
-    .active-card-meta {
-      display: flex;
-      gap: 16px;
-      font-size: 13px;
-      color: var(--text-secondary);
-      flex-wrap: wrap;
-    }
-
-    .active-card-meta span strong {
-      color: var(--text-primary);
-    }
-
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 16px;
-      margin-bottom: 24px;
-    }
-
-    .stat {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-color);
-      border-radius: 12px;
-      padding: 20px;
-      transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-      position: relative;
-      overflow: hidden;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
-    .stat:hover {
-      background: var(--bg-surface-hover);
-      border-color: var(--border-color-hover);
-      transform: translateY(-2px);
-      box-shadow: 0 8px 24px rgba(99, 102, 241, 0.1);
-    }
-
-    .stat-info {
-      display: flex;
-      flex-direction: column;
-    }
-
-    .stat strong {
-      font-size: 32px;
-      font-weight: 700;
-      display: block;
-      margin-bottom: 4px;
-      background: linear-gradient(135deg, #ffffff 0%, #cbd5e1 100%);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-    }
-
-    .stat span {
-      font-size: 13px;
-      color: var(--text-secondary);
-      font-weight: 500;
-    }
-
-    .stat-icon-wrapper {
-      width: 44px;
-      height: 44px;
-      border-radius: 10px;
-      background: rgba(255, 255, 255, 0.04);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      border: 1px solid rgba(255, 255, 255, 0.06);
-    }
-
-    .stat-icon {
-      width: 22px;
-      height: 22px;
-      color: var(--primary);
-    }
-
-    .stat:nth-child(2) .stat-icon { color: var(--warning); }
-    .stat:nth-child(3) .stat-icon { color: var(--success); }
-
-    /* New style additions */
-    .header-badge-link {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid var(--border-color);
-      border-radius: 6px;
-      color: var(--text-secondary);
-      text-decoration: none;
-      font-size: 12px;
-      font-weight: 600;
-      transition: all 0.2s ease;
-      height: 24px;
-      box-sizing: border-box;
-    }
-    .header-badge-link:hover {
-      background: rgba(255, 255, 255, 0.1);
-      border-color: var(--border-color-hover);
-      color: var(--text-primary);
-      transform: translateY(-1px);
-    }
-    .flex-row-container {
-      display: flex;
-      gap: 20px;
-      flex-wrap: wrap;
-      margin-bottom: 24px;
-    }
-    .flex-row-container > * {
-      flex: 1;
-      min-width: 320px;
-      margin-bottom: 0 !important;
-    }
-    .vps-recommend-tab {
-      position: fixed;
-      right: 0;
-      top: 50%;
-      transform: translateY(-50%);
-      width: 38px;
-      height: auto;
-      min-height: 150px;
-      background: var(--primary-gradient);
-      border: 1px solid var(--border-color-hover);
-      border-right: none;
-      border-radius: 8px 0 0 8px;
-      padding: 16px 6px;
-      color: white;
-      font-weight: 700;
-      font-size: 13px;
-      line-height: 1.4;
-      text-align: center;
-      cursor: pointer;
-      z-index: 999;
-      box-shadow: -4px 0 20px rgba(99, 102, 241, 0.3);
-      transition: all 0.3s ease;
-      writing-mode: vertical-rl;
-      text-orientation: mixed;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 4px;
-    }
-    .vps-recommend-tab:hover {
-      padding-right: 10px;
-      box-shadow: -4px 0 25px rgba(99, 102, 241, 0.5);
-    }
-
+    .eyebrow { display: block; font-size: 13px; color: #a7b3c6; margin: 0 0 6px; }
+    .connection h2 { display: flex; gap: 10px; align-items: center; line-height: 1.35; }
+    .connection h2::before { content: ""; width: 10px; height: 10px; flex: none; border-radius: 50%; background: #8996ab; }
+    .connection[data-tone="ok"] h2::before { background: #47d4a3; }
+    .connection[data-tone="busy"] h2::before { background: #f3bb62; }
+    .connection[data-tone="error"] h2::before { background: #fa8395; }
+    .connection-value { font-size: 14px; color: #e2e7f0; overflow-wrap: anywhere; }
+    .connection .address, .node-address { font-family: ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .connection-note { grid-column: 1/-1; margin: 0; color: #b0bfd2; font-size: 13px; overflow-wrap: anywhere; }
+    .quiet { background: transparent; color: #c5cede; }
+    .node-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 18px 20px 8px; }
+    .node-head h2 { margin-right: auto; }
+    .scan { padding: 0 20px 15px; font-size: 13px; color: #b0bfd2; font-variant-numeric: tabular-nums; }
+    .scan progress { display: block; width: 100%; height: 4px; margin-top: 10px; accent-color: #7d8cf5; }
+    .scan p { margin: 5px 0 0; overflow-wrap: anywhere; color: #e7bd88; }
+    .scan progress::-webkit-progress-bar { background: #2b3547; border-radius: 3px; }
+    .scan progress::-webkit-progress-value { background: #8592f7; border-radius: 3px; }
+    .scan progress { appearance: none; border: 0; background: #2b3547; border-radius: 3px; }
+    .node-count { display: inline-block; margin-left: 7px; color: #a7b3c6; font-size: 14px; font-weight: 500; }
+    .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 0 20px 16px; }
+    .toolbar select { height: 42px; padding: 0 10px; background: #182132; color: var(--text-primary); border: 1px solid #344054; border-radius: 7px; font-size: 14px; }
+    .filter-check { display: inline-flex; gap: 5px; align-items: center; font-size: 14px; min-height: 36px; }
+    .filter-check input { accent-color: #797ee8; }
+    .node-panel button[aria-expanded="true"], .node-panel .has-filters { color: #c1c7ff; border-color: #666caa; }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .vps-links {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -3424,62 +3006,6 @@ INDEX_HTML = r"""<!doctype html>
     .forum-link:hover {
       color: #a5b4fc;
       text-decoration: underline;
-    }
-
-    .toolbar {
-      position: relative;
-      z-index: 50;
-      background: var(--bg-surface);
-      border: 1px solid var(--border-color);
-      border-radius: 12px;
-      padding: 16px;
-      margin-bottom: 24px;
-      display: flex;
-      gap: 16px;
-      flex-wrap: wrap;
-      align-items: center;
-    }
-
-    .toolbar select {
-      width: 180px;
-      height: 42px;
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid var(--border-color);
-      border-radius: 8px;
-      padding: 0 12px;
-      color: var(--text-primary);
-      font-family: inherit;
-      font-size: 14px;
-      outline: none;
-      transition: all 0.2s ease;
-      cursor: pointer;
-    }
-
-    .toolbar select:focus {
-      border-color: var(--primary);
-      box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
-      background: #0f172a;
-    }
-
-    .toolbar > input {
-      flex: 1;
-      min-width: 250px;
-      height: 42px;
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid var(--border-color);
-      border-radius: 8px;
-      padding: 0 16px;
-      color: var(--text-primary);
-      font-family: inherit;
-      font-size: 14px;
-      transition: all 0.2s ease;
-    }
-
-    .toolbar > input:focus {
-      outline: none;
-      border-color: var(--primary);
-      box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
-      background: rgba(15, 23, 42, 0.8);
     }
 
     .country-filter {
@@ -3647,66 +3173,36 @@ INDEX_HTML = r"""<!doctype html>
       outline: none;
     }
 
-    .table-wrapper {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-color);
-      border-radius: 16px;
-      overflow: hidden;
-      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
-    }
-
-    .table-container {
-      overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
-    }
-
-    table {
-      width: 100%;
-      min-width: 1120px;
-      border-collapse: collapse;
-      text-align: left;
-      table-layout: fixed;
-    }
-
-    th, td {
-      padding: 14px 20px;
-      border-bottom: 1px solid var(--border-color);
-      font-size: 14px;
-    }
-
-    th {
-      background: rgba(17, 24, 39, 0.4);
-      font-size: 12px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.8px;
-      color: var(--text-secondary);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    tr {
-      transition: background 0.2s ease;
-    }
-
-    tr:hover {
-      background: rgba(255, 255, 255, 0.015);
-    }
-
-    .active-row {
-      background: var(--active-row-bg) !important;
-      outline: 2px solid var(--success) !important;
-      outline-offset: -2px;
-      position: relative;
-      z-index: 5;
-    }
-
-    .active-row td {
-      border-bottom: 1px solid var(--active-row-border);
-      border-top: 1px solid var(--active-row-border);
-    }
-
+    .node-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+    .node-table th, .node-table td { text-align: left; padding: 8px 16px; border-top: 1px solid var(--border-color); }
+    .node-table thead th { position: sticky; top: 0; z-index: 1; font-size: 12px; font-weight: 500; color: #a9b6c9; background: #172130; }
+    .node-table th:first-child, .node-table td:first-child { padding-left: 20px; }
+    .node-table th:last-child, .node-table td:last-child { text-align: right; padding-right: 20px; }
+    .node-col { width: 45%; }
+    .state-col { width: 20%; }
+    .latency-col { width: 19%; }
+    .node-table .active-row { background: #14252a; }
+    .node-table .empty-row { padding-block: 30px; color: var(--text-secondary); text-align: center; font-size: 14px; }
+    .node-link { display: flex; flex-direction: column; align-items: start; gap: 3px; max-width: 100%; min-height: 42px; padding: 3px 0; border: 0; background: transparent; text-align: left; }
+    .node-link:hover:not(:disabled) { background: transparent; color: #c1c7ff; }
+    .node-name { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+    .node-name::after { content: "›"; margin-left: 6px; color: #939fb2; }
+    .node-address { font-size: 12px; font-weight: 400; color: #a5b2c6; overflow-wrap: anywhere; }
+    .switch-btn { min-width: 64px; background: #494dc1; color: white; }
+    .switch-btn:hover:not(:disabled) { background: #5c60d4; }
+    .switch-btn:disabled { background: transparent; border-color: #323b4c; }
+    .current-marker { color: #9daebf; padding-right: 10px; }
+    .detail-list { display: grid; grid-template-columns: auto 1fr; gap: 12px 20px; font-size: 14px; }
+    .detail-list dt { color: var(--text-secondary); }
+    .detail-list dd { margin: 0; overflow-wrap: anywhere; }
+    .dialog-head, .dialog-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .dialog-head h3 { margin: 0; font-size: 18px; }
+    .dialog-actions { justify-content: flex-end; margin-top: 20px; }
+    .about-links { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; }
+    .about-links a { color: #b5bfff; }
+    .project-links summary { color: var(--text-secondary); cursor: pointer; padding-block: 8px; }
+    .pagination-container { padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--border-color); color: #a9b6c9; font-size: 13px; }
+    .page-buttons { display: flex; align-items: center; gap: 6px; }
     .badge {
       padding: 4px 10px;
       border-radius: 6px;
@@ -3762,69 +3258,6 @@ INDEX_HTML = r"""<!doctype html>
       border-color: rgba(59, 130, 246, 0.24);
     }
 
-    .current-badge {
-      background: rgba(99, 102, 241, 0.15);
-      color: #818cf8;
-      border-color: rgba(99, 102, 241, 0.3);
-    }
-
-    .table-actions {
-      display: flex;
-      gap: 8px;
-      align-items: center;
-      white-space: nowrap;
-    }
-
-    .connect-btn {
-      background: transparent;
-      color: #818cf8;
-      border: 1px solid rgba(99, 102, 241, 0.4);
-      border-radius: 6px;
-      padding: 0 12px;
-      height: 30px;
-      font-size: 12px;
-      font-weight: 600;
-      transition: all 0.2s ease;
-      cursor: pointer;
-    }
-
-    .connect-btn:hover:not(:disabled) {
-      background: var(--primary-gradient);
-      color: white;
-      border-color: transparent;
-      box-shadow: 0 4px 10px rgba(99, 102, 241, 0.3);
-    }
-
-    .connect-btn:disabled {
-      opacity: 0.3;
-      cursor: not-allowed;
-    }
-
-    .test-btn {
-      background: transparent;
-      color: #34d399;
-      border: 1px solid rgba(16, 185, 129, 0.4);
-      border-radius: 6px;
-      padding: 0 12px;
-      height: 30px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.2s ease;
-    }
-
-    .test-btn:hover:not(:disabled) {
-      background: var(--success-gradient);
-      color: white;
-      border-color: transparent;
-      box-shadow: 0 4px 10px rgba(16, 185, 129, 0.3);
-    }
-
-    .test-btn:disabled {
-      opacity: 0.4;
-      cursor: not-allowed;
-    }
-
     .mono {
       font-family: 'JetBrains Mono', Consolas, monospace;
       font-size: 13px;
@@ -3866,66 +3299,43 @@ INDEX_HTML = r"""<!doctype html>
       opacity: 0.8;
     }
 
-    @media (max-width: 768px) {
-      header {
-        flex-direction: column;
-        align-items: flex-start;
-        padding: 16px 20px;
-        position: static;
-      }
-      .btn-group {
-        width: 100%;
-        margin-top: 12px;
-        gap: 8px;
-        flex-wrap: wrap;
-      }
-      .btn-group > button,
-      .btn-group > .btn-telegram,
-      .btn-group > .dropdown {
-        flex: 1 1 calc(50% - 4px);
-        min-width: 0;
-      }
-      .btn-group .dropdown {
-        display: flex;
-      }
-      .btn-group .dropdown button {
-        width: 100%;
-        flex: 1;
-      }
-      #github_dropdown {
-        left: 0;
-        right: auto;
-        width: min(280px, calc(100vw - 40px));
-        min-width: 0;
-      }
-      main {
-        padding: 16px 20px;
-      }
-      .active-card {
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 16px;
-      }
-      .active-card button {
-        width: 100%;
-      }
-      button, .btn-telegram {
-        min-height: 44px;
-      }
-      .input-field,
-      .toolbar select,
-      .toolbar > input {
-        font-size: 16px;
-      }
+    @media (max-width: 720px) {
+      .topbar { height: 52px; }
+      main { padding-block: 12px 24px; }
+      .connection { grid-template-columns: minmax(0, 1fr) auto; gap: 10px 12px; padding: 14px 16px; margin-bottom: 12px; }
+      .connection-state { grid-column: 1; grid-row: 1; }
+      #disconnect_btn { grid-column: 2; grid-row: 1; }
+      .connection-field { grid-column: 1/-1; display: flex; gap: 12px; align-items: baseline; }
+      .connection-field .eyebrow { margin: 0; flex: 0 0 auto; }
+      .node-head { padding: 12px 12px 6px; }
+      .node-head h2 { font-size: 18px; }
+      .node-head button, .topbar button, .switch-btn, .page-buttons button { min-height: 44px; }
+      .scan { padding: 0 12px 12px; }
+      .toolbar { display: grid; grid-template-columns: 1fr 1fr; padding: 0 12px 12px; }
+      .country-filter { grid-column: 1; grid-row: 1; width: 100%; }
+      .country-filter-panel { width: min(280px, calc(100vw - 68px)); }
+      .node-col { width: 39%; }
+      .state-col { width: 20%; }
+      .latency-col { width: 22%; }
+      .node-table th, .node-table td { padding: 6px 3px; }
+      .node-table th:first-child, .node-table td:first-child { padding-left: 10px; }
+      .node-table th:last-child, .node-table td:last-child { padding-right: 10px; }
+      .node-table .badge { padding: 3px 5px; white-space: nowrap; }
+      .switch-btn { min-width: 44px; padding: 0 8px; }
+      .node-link { min-height: 44px; }
+      .node-address { font-size: 11px; }
+      .pagination-container { padding: 10px; }
+      .page-buttons button { padding-inline: 8px; }
+      .modal { padding: 12px !important; }
+      .modal-content { width: 100% !important; padding: 16px !important; }
     }
-    
     /* Admin dropdown styles */
     .dropdown {
       position: relative;
       display: inline-block;
     }
     .dropdown-content {
-      display: none;
+      display: block;
       position: absolute;
       right: 0;
       margin-top: 6px;
@@ -4090,7 +3500,7 @@ INDEX_HTML = r"""<!doctype html>
     /* Option Card Styles for Proxy/Routing Settings */
     .option-group {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
       gap: 10px;
       margin-top: 6px;
     }
@@ -4102,6 +3512,10 @@ INDEX_HTML = r"""<!doctype html>
     }
     
     .option-card {
+      flex-direction: column;
+      align-items: flex-start;
+      min-width: 0;
+      white-space: normal;
       width: 100%;
       height: auto;
       background: rgba(255, 255, 255, 0.02);
@@ -4155,90 +3569,42 @@ INDEX_HTML = r"""<!doctype html>
 </head>
 <body>
 <header>
-  <div class="brand">
-    <h1>
-      <svg xmlns="http://www.w3.org/2000/svg" style="width:24px; height:24px; color:#818cf8;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
-      AimiliVPN 节点管理系统
-    </h1>
-    <div id="status" class="status" role="status" aria-live="polite"><span class="status-dot"></span>服务加载中...</div>
-  </div>
-  <div class="btn-group">
-
-    <div class="dropdown">
-      <button id="github_btn" class="btn-primary" type="button" aria-expanded="false" aria-controls="github_dropdown" style="background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color); color: var(--text-primary);">
-        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: middle; margin-right: 4px;"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-        <span id="github_version_label">V2.1.5 正式版</span>
-        <svg xmlns="http://www.w3.org/2000/svg" style="width:12px; height:12px; margin-left: 2px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" /></svg>
-      </button>
-      <div id="github_dropdown" class="dropdown-content github-dropdown">
-        <div class="version-current">
-          <div id="current_version_label" class="version-current-label">V2.1.5 正式版</div>
-          <div id="deployment_mode_label" class="version-current-meta">Python 源码部署 · 更新通道：main</div>
-        </div>
-        <button id="check_update_btn" type="button" onclick="checkForUpdate(event)">
-          <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H18.5" /></svg>
-          检测更新
-        </button>
-        <a href="https://github.com/baoweise-bot/aimili-vpngate/tree/main" target="_blank" rel="noopener noreferrer">GitHub main 主分支</a>
-        <a id="latest_release_link" href="https://github.com/baoweise-bot/aimili-vpngate/releases/latest" target="_blank" rel="noopener noreferrer">下载最新正式版</a>
-        <div id="update_check_status" class="update-check-status" role="status" aria-live="polite">点击“检测更新”查询 GitHub 最新正式版。</div>
-      </div>
-    </div>
-    <a href="https://t.me/arestemple" target="_blank" rel="noopener noreferrer" class="btn-telegram">
-      <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: middle; margin-right: 4px;"><path d="M16 8A8 8 0 1 1 0 8a8 8 0 0 1 16 0zM8.287 5.906c-.778.324-2.334.994-4.666 2.01-.378.15-.577.298-.595.442-.03.243.275.339.69.47l.175.055c.408.133.958.288 1.243.294.26.006.549-.1.868-.32 2.179-1.471 3.304-2.214 3.374-2.23.05-.012.12-.026.166.016.047.041.042.12.037.141-.03.129-1.227 1.241-1.846 1.817-.193.18-.33.307-.358.336-.063.065-.129.13-.19.193-.34.347-.597.609-.043.974.265.175.474.319.684.457.228.15.457.301.765.503.074.049.143.098.207.143.297.206.58.404.916.373.195-.018.398-.2.502-.754.25-1.332.74-4.22.842-5.281.01-.088.001-.22-.103-.312-.104-.092-.252-.09-.323-.087a1.52 1.52 0 0 0-.254.04z"/></svg>
-      Telegram
-    </a>
-    <button id="refresh" class="btn-primary" style="background: var(--success-gradient);">
-      <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H18.5" /></svg>
-      更新节点
-    </button>
-    <div class="dropdown">
-      <button id="admin_btn" class="btn-primary" type="button" aria-expanded="false" aria-controls="admin_dropdown" style="background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color); color: var(--text-primary);">
-        <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" /></svg>
-        管理员
-        <svg xmlns="http://www.w3.org/2000/svg" style="width:12px; height:12px; margin-left: 2px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" /></svg>
-      </button>
-      <div id="admin_dropdown" class="dropdown-content">
-        <a href="javascript:void(0)" onclick="openCredentialsModal()">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" /></svg>
-          网页安全
-        </a>
-        <a href="javascript:void(0)" onclick="openNetworkModal()">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
-          代理设置
-        </a>
-        <a href="javascript:void(0)" onclick="openGatewayModal()">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" /></svg>
-          网关设置
-        </a>
-        <a href="javascript:void(0)" onclick="openLogsModal()">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
-          日志
-        </a>
-        <a href="javascript:void(0)" onclick="logoutAdmin()" style="color: var(--danger); border-top: 1px solid rgba(255,255,255,0.05);">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" /></svg>
-          退出
-        </a>
+  <div class="topbar">
+    <div class="brand"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" style="width:24px; height:24px; color:#818cf8;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg><h1>AimiliVPN</h1><span>节点面板</span></div>
+    <div class="dropdown" id="admin_menu">
+      <button id="admin_btn" type="button" aria-expanded="false" aria-controls="admin_dropdown">管理 <span aria-hidden="true">⌄</span></button>
+      <div id="admin_dropdown" class="dropdown-content" hidden>
+        <button type="button" onclick="openNetworkModal()">代理与路由</button>
+        <button type="button" onclick="openScopeModal()">订阅范围</button>
+        <button type="button" onclick="openGatewayModal()">网关自检</button>
+        <button type="button" onclick="openLogsModal()">运行日志</button>
+        <button type="button" onclick="openCredentialsModal()">登录与安全</button>
+        <button type="button" onclick="showModal('about_modal')">版本与帮助</button>
+        <button type="button" onclick="logoutAdmin()">退出登录</button>
       </div>
     </div>
   </div>
 </header>
 <main>
-  
-    <!-- 当前连接活动节点卡片 -->
-    <section class="active-node-section" id="active_node_card" style="margin-bottom: 24px;">
-      <!-- Rendered dynamically by render() -->
-    </section>
-
-
-
-  <section class="toolbar">
-    <select id="status_filter">
-      <option value="all">全部节点</option>
-      <option value="available">可用节点</option>
-      <option value="testing">检测中</option>
-      <option value="unavailable">失效节点</option>
-    </select>
+  <section class="connection" id="active_node_card" aria-labelledby="connection_label">
+    <div class="connection-state"><span class="eyebrow" id="connection_label">代理状态</span><h2 id="connection_status" role="status">正在读取</h2></div>
+    <div class="connection-field"><span class="eyebrow">当前节点</span><span class="connection-value" id="connection_node">—</span></div>
+    <div class="connection-field"><span class="eyebrow">服务器本机代理</span><code class="connection-value address" id="local_proxy">—</code></div>
+    <button class="quiet" id="disconnect_btn" type="button" onclick="disconnectNode()" hidden>断开连接</button>
+    <p class="connection-note" id="connection_note" hidden></p>
+  </section>
+  <section class="node-panel" aria-labelledby="node_list_heading">
+    <div class="node-head">
+      <h2 id="node_list_heading" tabindex="-1">节点列表<span class="node-count" id="node_count"></span></h2>
+      <button id="filters_btn" type="button" aria-expanded="false" aria-controls="list_filters">筛选</button>
+      <button class="quiet" id="refresh" type="button">更新节点</button>
+    </div>
+    <div class="scan">
+      <label for="scan_progress" id="scan_label">正在读取节点</label>
+      <progress id="scan_progress" aria-label="本轮节点检测进度" hidden></progress>
+      <p id="scan_note" hidden></p>
+    </div>
+    <div class="toolbar" id="list_filters" role="group" aria-label="筛选当前列表" hidden>
     <div class="country-filter" id="country_filter">
       <button
         id="country_filter_button"
@@ -4255,81 +3621,45 @@ INDEX_HTML = r"""<!doctype html>
       <div id="country_filter_panel" class="country-filter-panel" role="group" aria-label="国家筛选" hidden>
         <div id="country_filter_options" class="country-filter-options"></div>
         <div class="country-filter-footer">
-          <button class="country-filter-clear" type="button" onclick="clearDiscoveryCountries(event)">清空选择</button>
+          <button class="country-filter-clear" type="button" onclick="clearCountryFilter(event)">清空选择</button>
         </div>
       </div>
     </div>
-    <select id="ip_type_filter">
-      <option value="">所有IP类型</option>
-      <option value="residential">住宅IP</option>
-      <option value="hosting">机房IP</option>
-    </select>
-    <button id="btn_favorites" class="toolbar-btn" type="button" onclick="toggleFavoritesView()" style="margin-left: auto; height: 42px; gap: 6px;">
-      <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.907c.961 0 1.371 1.24.588 1.81l-3.97 2.883a1 1 0 00-.364 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.971-2.883a1 1 0 00-1.175 0l-3.97 2.883c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.364-1.118l-3.97-2.883c-.783-.57-.372-1.81.588-1.81h4.906a1 1 0 00.951-.69l1.519-4.674z" />
-      </svg>
-      收藏菜单
-    </button>
+      <select id="status_filter" aria-label="节点状态">
+        <option value="all">全部状态</option><option value="available">可用</option><option value="testing">检测中</option><option value="not_checked">待检测</option><option value="unavailable">不可用</option>
+      </select>
+      <select id="ip_type_filter" aria-label="IP 类型"><option value="">全部 IP 类型</option><option value="residential">住宅 IP</option><option value="hosting">机房 IP</option></select>
+      <label class="filter-check"><input id="favorites_only" type="checkbox">只看收藏</label>
+      <button id="clear_filters" type="button" class="quiet" hidden>清除筛选</button>
+    </div>
+    <table class="node-table">
+      <caption class="sr-only">节点列表，选择节点名称可查看详情</caption>
+      <colgroup><col class="node-col"><col class="state-col"><col class="latency-col"><col></colgroup>
+      <thead><tr><th scope="col">国家 / 节点</th><th scope="col">状态</th><th scope="col">延迟</th><th scope="col">操作</th></tr></thead>
+      <tbody id="rows"><tr><td colspan="4" class="empty-row">正在读取节点…</td></tr></tbody>
+    </table>
+    <div id="pagination_container" class="pagination-container" hidden>
+      <span id="page_range"></span>
+      <div class="page-buttons"><button id="btn_first_page" type="button">首页</button><button id="btn_prev_page" type="button">上一页</button><span id="page_number"></span><button id="btn_next_page" type="button">下一页</button><button id="btn_last_page" type="button">尾页</button></div>
+    </div>
   </section>
-  <div id="favorites_panel" style="display: none; background: rgba(22, 30, 49, 0.97); border: 1px solid var(--border-color); border-radius: 16px; padding: 20px; margin-bottom: 20px; animation: modalFadeIn 0.25s ease-out;">
-    <div style="display: flex; flex-direction: column; gap: 16px;">
-      <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px;">
-        <div style="display: flex; flex-direction: column; gap: 4px;">
-          <span style="font-size: 15px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 6px;">
-            ⭐ 收藏专属管理面板
-          </span>
-          <span style="font-size: 13px; color: var(--text-secondary);">
-            在这里管理您的收藏节点过滤，以及设置出站连接漂移策略。
-          </span>
-        </div>
-        <div style="display: flex; gap: 12px; align-items: center;">
-          <button id="btn_toggle_fav_routing" type="button" class="toolbar-btn" style="height: 36px; padding: 0 14px; font-size: 13px; border-radius: 6px;" onclick="toggleFavRouting()">
-            启用仅用收藏出站
-          </button>
-        </div>
-      </div>
-      
-      <div style="border-top: 1px solid rgba(255,255,255,0.06); padding-top: 16px;">
-        <div style="padding: 10px 14px; background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.25); border-radius: 8px; font-size: 12px; color: var(--warning); line-height: 1.5;">
-          <strong>仅用收藏是强锁定模式。</strong>开启后只会连接收藏节点；如果收藏节点全部不可用，系统不会切换到非收藏节点。
-        </div>
-      </div>
+
+  <div id="node_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="node_modal_title" aria-hidden="true">
+    <div class="modal-content" tabindex="-1">
+      <div class="dialog-head"><h3 id="node_modal_title">节点详情</h3><button type="button" onclick="hideModal('node_modal')">关闭</button></div>
+      <dl id="node_detail" class="detail-list"></dl>
+      <div class="dialog-actions"><button id="detail_favorite" type="button">收藏</button><button id="detail_test" type="button">复测节点</button></div>
     </div>
   </div>
-
-  <div class="table-wrapper">
-    <div class="table-container">
-      <table>
-        <thead>
-          <tr>
-            <th style="width: 90px;">状态</th>
-            <th style="width: 220px;">IP 地址 : 端口</th>
-            <th style="width: 125px;">延迟</th>
-            <th>物理位置</th>
-            <th>运营主体 / ISP</th>
-            <th style="width: 110px;">IP 类型</th>
-            <th style="width: 230px;">操作</th>
-          </tr>
-        </thead>
-        <tbody id="rows"></tbody>
-      </table>
-    </div>
-    
-    <!-- 分页控制栏 -->
-    <div id="pagination_container" class="pagination-container" style="padding: 16px; display: none; justify-content: space-between; align-items: center; border-top: 1px solid var(--border-color); flex-wrap: wrap; gap: 12px;">
-      <div style="font-size: 13px; color: var(--text-secondary);">
-        显示第 <span id="page_start" style="color: var(--text-primary); font-weight:600;">0</span> - <span id="page_end" style="color: var(--text-primary); font-weight:600;">0</span> 条，共 <span id="filtered_count" style="color: var(--text-primary); font-weight:600;">0</span> 条备选节点
-      </div>
-      <div style="display: flex; gap: 8px; align-items: center;">
-        <button id="btn_first_page" class="connect-btn" style="height: 32px; padding: 0 10px;">首页</button>
-        <button id="btn_prev_page" class="connect-btn" style="height: 32px; padding: 0 10px;">上一页</button>
-        <span style="font-size: 13px; color: var(--text-secondary); margin: 0 8px;">
-          页码 <strong id="current_page_val" style="color: var(--primary);">1</strong> / <strong id="total_pages_val">1</strong>
-        </span>
-        <button id="btn_next_page" class="connect-btn" style="height: 32px; padding: 0 10px;">下一页</button>
-        <button id="btn_last_page" class="connect-btn" style="height: 32px; padding: 0 10px;">尾页</button>
-      </div>
-    </div>
+  <div id="scope_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="scope_title" aria-hidden="true">
+    <form class="modal-content" id="scope_form" tabindex="-1">
+      <div class="dialog-head"><h3 id="scope_title">订阅范围</h3><button type="button" onclick="hideModal('scope_modal')">关闭</button></div>
+      <p id="scope_hint">留空获取所有国家。要限制后台获取的节点，请填写国家代码，例如 JP, KR。</p>
+      <label class="form-label" for="scope_codes">订阅国家代码</label>
+      <input class="input-field" id="scope_codes" aria-describedby="scope_hint" autocomplete="off" spellcheck="false">
+      <p id="scope_feedback" role="status"></p>
+      <div class="dialog-actions"><button class="btn-primary" id="scope_save" type="submit">保存并更新节点</button></div>
+    </form>
   </div>
 
   <!-- Credentials Modal (网页安全设置) -->
@@ -4408,6 +3738,9 @@ INDEX_HTML = r"""<!doctype html>
                 <div class="option-card-title">自动配置</div>
                 <div class="option-card-desc">智能切换，最稳定</div>
               </button>
+              <button type="button" class="option-card" data-value="favorites" aria-pressed="false" onclick="setRoutingMode('favorites')">
+                <div class="option-card-title">仅用收藏</div><div class="option-card-desc">只连接已收藏的节点</div>
+              </button>
               <button type="button" class="option-card" data-value="fixed_ip" aria-pressed="false" onclick="setRoutingMode('fixed_ip')">
                 <div class="option-card-title">固定 IP</div>
                 <div class="option-card-desc">锁定IP，不自动切换</div>
@@ -4459,19 +3792,18 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 
 
-  <!-- VPS 购买推荐 Modal -->
-  <div id="vps_recommend_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="vps_modal_title" aria-hidden="true">
-    <div class="modal-content" tabindex="-1" style="max-width: 640px;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px;">
-        <h3 id="vps_modal_title" style="margin: 0; font-size: 18px; font-weight: 700; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:20px; height:20px; color: var(--warning);" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9.663 17h4.673M12 3v1m6.364.364l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z" /></svg>
-          VPS 购买推荐
-        </h3>
-        <button type="button" aria-label="关闭 VPS 推荐" onclick="closeVpsModal()" style="background: transparent; border: none; padding: 4px; cursor: pointer; color: var(--text-secondary); width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; border-radius: 50%;" onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='transparent'">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:18px; height:18px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
-        </button>
+  <div id="about_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="about_title" aria-hidden="true">
+    <div class="modal-content" tabindex="-1">
+      <div class="dialog-head"><h3 id="about_title">版本与帮助</h3><button type="button" onclick="hideModal('about_modal')">关闭</button></div>
+      <div class="version-current"><strong id="current_version_label">AimiliVPN</strong><div id="deployment_mode_label" class="version-current-meta"></div></div>
+      <button id="check_update_btn" type="button" onclick="checkForUpdate(event)">检测更新</button>
+      <div id="update_check_status" class="update-check-status" role="status" hidden></div>
+      <div class="about-links">
+        <a href="https://github.com/OpenMili/aimili-vpngate/tree/main" target="_blank" rel="noopener noreferrer">项目源码</a>
+        <a id="latest_release_link" href="https://github.com/OpenMili/aimili-vpngate/releases/latest" target="_blank" rel="noopener noreferrer">正式版下载</a>
+        <a href="https://t.me/arestemple" target="_blank" rel="noopener noreferrer">Telegram</a>
       </div>
-      
+      <details class="project-links"><summary>项目支持与 VPS 推荐</summary>
       <div class="vps-links">
         <div class="vps-item">
           <span class="vps-tag tag-normal">RNVPS (RackNerd) 推荐</span>
@@ -4499,10 +3831,9 @@ INDEX_HTML = r"""<!doctype html>
           <span style="color: var(--primary); font-weight: bold;">TRX (TRC20):</span> TSdzCW6JvsrqcppodYjhSrku4mYmDJ9pxf
         </div>
       </div>
+      </details>
     </div>
   </div>
-
-  <button type="button" class="vps-recommend-tab" onclick="openVpsModal()">VPS购买推荐</button>
 
   <!-- Gateway Modal (网关自检与代理测试) -->
   <div id="gateway_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="gateway_modal_title" aria-hidden="true">
@@ -4617,10 +3948,8 @@ const favoriteRequestIds = new Set();
 let disconnectInFlight = false;
 let currentPage = 1;
 const pageSize = 50;
-let currentPageNodes = [];
-let selectedDiscoveryCountries = new Set();
-let discoveryCountriesInitialized = false;
-let discoveryCountriesDirty = false;
+const listCountries = new Set();
+let detailNodeId = "";
 let countryFilterSignature = "";
 let lastNodesSnapshotSignature = "";
 
@@ -4657,13 +3986,16 @@ let previousBodyOverflow = "";
 function showModal(id, preferredFocusSelector) {
   const modal = $(id);
   if (!modal) return;
-  modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const trigger = document.activeElement;
+  modalReturnFocus = $("admin_menu").contains(trigger) ? $("admin_btn") : trigger;
+  setAdminMenu(false);
   previousBodyOverflow = document.body.style.overflow;
   activeModalId = id;
   modal.style.display = "flex";
   modal.setAttribute("aria-hidden", "false");
   document.body.style.overflow = "hidden";
   window.setTimeout(() => {
+    if (activeModalId !== id) return;
     const preferred = preferredFocusSelector ? modal.querySelector(preferredFocusSelector) : null;
     const first = preferred || modal.querySelector('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])');
     const focusTarget = first || modal.querySelector(".modal-content");
@@ -4680,15 +4012,17 @@ function hideModal(id) {
     document.body.style.overflow = previousBodyOverflow;
     const returnTarget = modalReturnFocus;
     modalReturnFocus = null;
-    if (returnTarget && document.contains(returnTarget)) returnTarget.focus();
+    const target = returnTarget && returnTarget.isConnected && !returnTarget.disabled
+      ? returnTarget : $("node_list_heading");
+    target.focus({preventScroll: true});
   }
 }
 function closeActiveModal() {
   if (activeModalId === "credentials_modal") closeCredentialsModal();
   else if (activeModalId === "network_modal") closeNetworkModal();
-  else if (activeModalId === "vps_recommend_modal") closeVpsModal();
   else if (activeModalId === "gateway_modal") closeGatewayModal();
   else if (activeModalId === "logs_modal") closeLogsModal();
+  else if (activeModalId) hideModal(activeModalId);
 }
 document.querySelectorAll(".modal").forEach(modal => {
   modal.addEventListener("mousedown", event => {
@@ -4706,13 +4040,14 @@ document.addEventListener("keydown", event => {
   }
   if (event.key !== "Tab") return;
   const focusable = Array.from(modal.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
-  if (!focusable.length) {
+  const visible = focusable.filter(el => el.getClientRects().length);
+  if (!visible.length) {
     event.preventDefault();
     modal.querySelector(".modal-content").focus();
     return;
   }
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
+  const first = visible[0];
+  const last = visible[visible.length - 1];
   if (event.shiftKey && document.activeElement === first) {
     event.preventDefault();
     last.focus();
@@ -4731,21 +4066,17 @@ function setHtmlIfChanged(element, html) {
 function isPageVisible() {
   return typeof document.hidden !== "boolean" || !document.hidden;
 }
-const base=p=>(p||"").split(/[\\/]/).pop();
-function time(ts){return ts?new Date(ts*1000).toLocaleString():"从未"}
-function speed(v){return v?`${(v*8/1000/1000).toFixed(1)} Mbps`:"-"}
-
-const translateQuality = q => {
-  const dict = {"normal": "普通", "proxy": "代理", "datacenter": "数据中心", "mobile": "移动端"};
-  return dict[q] || q || "-";
-};
-
 const translateIpType = t => {
   const dict = {"residential": "住宅 IP", "hosting": "机房 IP", "mobile": "移动网", "unknown": "未知", "proxy": "代理 IP"};
   return dict[t] || t || "-";
 };
 
-const translateConfidence = value => ({high: "高", medium: "中", low: "低"}[value] || "未知");
+function ipTypeLabel(node) {
+  if (!node.ip_type) return "尚无结果";
+  if (node.ip_type === "unknown") return "未能确认";
+  if (node.ip_type === "residential") return "疑似住宅 IP";
+  return translateIpType(node.ip_type);
+}
 
 const translateCountry = c => {
   const dict = {
@@ -4850,26 +4181,14 @@ function nodeLatencyHtml(node) {
   return "-";
 }
 
-function syncDiscoveryCountriesFromState() {
-  if (discoveryCountriesInitialized && discoveryCountriesDirty) return;
-  const saved = Array.isArray(state.discovery_countries) ? state.discovery_countries : [];
-  selectedDiscoveryCountries = new Set(
-    saved
-      .map(code => String(code || "").trim().toUpperCase())
-      .filter(code => /^[A-Z]{2}$/.test(code))
-  );
-  discoveryCountriesInitialized = true;
-}
-
 function updateCountryFilterLabel() {
   const label = $("country_filter_label");
   if (!label) return;
-  const count = selectedDiscoveryCountries.size;
+  const count = listCountries.size;
   label.textContent = count ? `已选 ${count} 个国家` : "所有国家";
 }
 
 function updateCountryFilter() {
-  syncDiscoveryCountriesFromState();
   const countries = new Map();
   nodes.forEach(node => {
     if (!node) return;
@@ -4883,7 +4202,7 @@ function updateCountryFilter() {
     current.count += 1;
     countries.set(code, current);
   });
-  selectedDiscoveryCountries.forEach(code => {
+  listCountries.forEach(code => {
     if (!countries.has(code)) {
       countries.set(code, { code, name: code, count: 0 });
     }
@@ -4894,6 +4213,7 @@ function updateCountryFilter() {
   const signature = JSON.stringify(options);
   if (signature !== countryFilterSignature) {
     const container = $("country_filter_options");
+    const focusedCode = container.contains(document.activeElement) ? document.activeElement.value : null;
     container.innerHTML = options.length
       ? options.map(item => `
           <label class="country-option">
@@ -4901,8 +4221,8 @@ function updateCountryFilter() {
               class="country-option-input"
               type="checkbox"
               value="${esc(item.code)}"
-              ${selectedDiscoveryCountries.has(item.code) ? "checked" : ""}
-              onchange="toggleDiscoveryCountry(this)"
+              ${listCountries.has(item.code) ? "checked" : ""}
+              onchange="toggleListCountry(this)"
             >
             <span class="country-option-box" aria-hidden="true"></span>
             <span class="country-option-flag" aria-hidden="true">${esc(countryFlag(item.code))}</span>
@@ -4911,10 +4231,14 @@ function updateCountryFilter() {
           </label>
         `).join("")
       : '<div style="padding:12px; color:var(--text-secondary); font-size:13px;">暂无国家数据</div>';
+    if (focusedCode) {
+      const next = Array.from(container.querySelectorAll("input")).find(input => input.value === focusedCode);
+      (next || $("country_filter_button")).focus({preventScroll: true});
+    }
     countryFilterSignature = signature;
   }
   document.querySelectorAll(".country-option-input").forEach(input => {
-    input.checked = selectedDiscoveryCountries.has(input.value);
+    input.checked = listCountries.has(input.value);
   });
   updateCountryFilterLabel();
 }
@@ -4927,21 +4251,19 @@ function setCountryFilterOpen(open) {
   panel.hidden = !open;
 }
 
-function toggleDiscoveryCountry(input) {
+function toggleListCountry(input) {
   const code = String(input.value || "").trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(code)) return;
-  if (input.checked) selectedDiscoveryCountries.add(code);
-  else selectedDiscoveryCountries.delete(code);
-  discoveryCountriesDirty = true;
+  if (input.checked) listCountries.add(code);
+  else listCountries.delete(code);
   currentPage = 1;
   updateCountryFilterLabel();
   render();
 }
 
-function clearDiscoveryCountries(event) {
+function clearCountryFilter(event) {
   if (event) event.stopPropagation();
-  selectedDiscoveryCountries.clear();
-  discoveryCountriesDirty = true;
+  listCountries.clear();
   document.querySelectorAll(".country-option-input").forEach(input => {
     input.checked = false;
   });
@@ -4956,7 +4278,7 @@ function getFilteredNodes() {
   return nodes.filter(n => {
     if (!n) return false;
     const countryCode = String(n.country_short || "").trim().toUpperCase();
-    if (selectedDiscoveryCountries.size && !selectedDiscoveryCountries.has(countryCode)) {
+    if (listCountries.size && !listCountries.has(countryCode)) {
       return false;
     }
     if (selectedIpType) {
@@ -4970,136 +4292,91 @@ function getFilteredNodes() {
     if (selectedStatus === "available" && n.probe_status !== "available" && !n.active) {
       return false;
     }
-    if (selectedStatus === "testing" && n.probe_status !== "testing") {
+    if (["testing", "not_checked"].includes(selectedStatus) && (n.active || (n.probe_status || "not_checked") !== selectedStatus)) {
       return false;
     }
     if (selectedStatus === "unavailable" && (n.probe_status !== "unavailable" || n.active)) {
       return false;
     }
     const favoriteIds = Array.isArray(state.favorite_node_ids) ? state.favorite_node_ids : [];
-    if (showFavoritesOnly && !favoriteIds.includes(n.id)) {
+    if ($("favorites_only").checked && !favoriteIds.includes(n.id)) {
       return false;
     }
     return true;
   });
 }
 
-function stableSortNodes() {
-  nodes.sort((a, b) => {
-    if (!a || !b) return 0;
-    const aScore = a.score || 0;
-    const bScore = b.score || 0;
-    if (bScore !== aScore) {
-      return bScore - aScore;
-    }
-    const aId = a.id || "";
-    const bId = b.id || "";
-    return aId.localeCompare(bId);
-  });
+function nodeAddress(node) {
+  const host = node.ip || node.remote_host;
+  return host ? formatUrlHost(host) + (node.remote_port ? ":" + node.remote_port : "") : "—";
 }
 
-function render(){
-  const versionLabel = state.app_version_label || "V2.1.5 正式版";
-  if ($("github_version_label")) $("github_version_label").textContent = versionLabel;
-  if ($("current_version_label")) $("current_version_label").textContent = versionLabel;
-  if ($("deployment_mode_label")) {
-    const modeLabel = state.deployment_mode_label || "Python 源码";
-    $("deployment_mode_label").textContent = `${modeLabel}部署 · 更新通道：main`;
-  }
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
 
-  const activeNode = nodes.find(n => n && n.active);
-  
-  // Render separated Active Node Card
-  const activeCardContainer = $("active_node_card");
-  let activeCardHtml = "";
-  if (state.is_connecting && !activeNode) {
-    const busyTitle = state.maintenance_running ? "正在更新节点" : "正在连接";
-    const busyLatency = state.maintenance_running ? "节点检测中" : (state.active_node_latency || "正在连接...");
-    const busyMessage = state.last_check_message || (state.maintenance_running ? "正在后台拉取并检测节点，已完成的结果会实时显示在下方列表。" : "正在与 VPN 节点建立加密隧道，请稍候...");
-    activeCardHtml = `
-      <div class="active-card" style="background: var(--bg-surface); border-color: var(--warning); box-shadow: 0 0 15px rgba(245, 158, 11, 0.15);">
-        <div class="active-card-info">
-          <div class="stat-icon-wrapper" style="background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.3); width: 48px; height: 48px; border-radius: 12px;">
-            <svg xmlns="http://www.w3.org/2000/svg" class="stat-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5" style="color: #f59e0b; width: 24px; height: 24px; animation: spin 2s linear infinite;"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H18" /></svg>
-          </div>
-          <div class="active-card-details">
-            <div class="active-card-title" style="color: var(--text-primary);">
-              <span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #f59e0b; border-color: rgba(245, 158, 11, 0.3);"><span class="badge-pulse" style="background: #f59e0b;"></span>${esc(busyTitle)}</span>
-              <strong>${esc(busyLatency)}</strong>
-            </div>
-            <div class="active-card-meta" style="margin-top: 4px;">
-              ${esc(busyMessage)}
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
-  } else if (activeNode) {
-    const latencyText = nodeLatencyHtml(activeNode);
-    const displayLocation = activeNode.location || translateCountry(activeNode.country) || "-";
-    const declaredFlag = countryFlag(activeNode.country_short);
-    const locationFlag = countryFlag(activeNode.geo_country_short || activeNode.country_short);
-    const ipTypeTitle = `${translateIpType(activeNode.ip_type)} · 置信度：${translateConfidence(activeNode.ip_type_confidence)} · 来源：${(activeNode.ip_type_sources || []).join(" + ") || "未知"}`;
-    activeCardHtml = `
-      <div class="active-card">
-        <div class="active-card-info">
-          <div class="stat-icon-wrapper" style="background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.3); width: 48px; height: 48px; border-radius: 12px;">
-            <svg xmlns="http://www.w3.org/2000/svg" class="stat-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5" style="color: #34d399; width: 24px; height: 24px;"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
-          </div>
-          <div class="active-card-details">
-            <div class="active-card-title">
-              <span class="badge available"><span class="badge-pulse"></span>已连接</span>
-              <strong>${declaredFlag ? `${esc(declaredFlag)} ` : ""}${esc(translateCountry(activeNode.country))} 节点</strong>
-            </div>
-            <div class="active-card-value mono" style="font-size: 20px; margin-top: 2px;">
-              ${esc(activeNode.ip || activeNode.remote_host)}:${activeNode.remote_port || ""}
-            </div>
-            <div class="active-card-meta" style="margin-top: 4px;">
-              <span title="IP 情报源推测位置；节点申报国家见标题">物理位置: <strong>${locationFlag ? `${esc(locationFlag)} ` : ""}${esc(displayLocation)}</strong></span>
-              <span style="margin-left: 12px;">延时: <strong>${latencyText}</strong></span>
-              <span style="margin-left: 12px;">运营主体: <strong>${esc(activeNode.owner || activeNode.as_name || "-")}</strong></span>
-              <span style="margin-left: 12px;" title="${esc(ipTypeTitle)}">IP 类型: <strong>${esc(translateIpType(activeNode.ip_type))}</strong></span>
-            </div>
-          </div>
-        </div>
-        <button class="btn-danger" ${disconnectInFlight ? "disabled" : ""} style="height: 38px; padding: 0 16px; border-radius: 8px;" onclick="disconnectNode()">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
-          断开连接
-        </button>
-      </div>
-    `;
-  } else {
-    activeCardHtml = `
-      <div class="active-card" style="background: var(--bg-surface); border-color: var(--border-color); box-shadow: none;">
-        <div class="active-card-info">
-          <div class="stat-icon-wrapper" style="background: rgba(244, 63, 94, 0.1); border-color: rgba(244, 63, 94, 0.2); width: 48px; height: 48px; border-radius: 12px;">
-            <svg xmlns="http://www.w3.org/2000/svg" class="stat-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5" style="color: var(--danger); width: 24px; height: 24px;"><path stroke-linecap="round" stroke-linejoin="round" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636" /></svg>
-          </div>
-          <div class="active-card-details">
-            <div class="active-card-title" style="color: var(--text-secondary);">
-              <span class="badge unavailable" style="padding: 2px 8px;">未连接</span> 当前未连接 VPN 节点
-            </div>
-            <div class="active-card-meta" style="margin-top: 4px;">
-              在下方列表中选择一个可用备用节点并点击 “切换” 按钮开始连接。
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
+function renderConnection(activeNode) {
+  let title = "未连接", tone = "idle", note = "";
+  const tunnelNode = activeNode || nodes.find(n => n.id === state.active_openvpn_node_id);
+  if (state.is_connecting) {
+    title = "正在连接"; tone = "busy"; note = state.last_check_message || "正在验证节点出口。";
+  } else if (activeNode && state.proxy_ok) {
+    title = "代理可用"; tone = "ok";
+    if (state.proxy_ip && state.proxy_ip !== "-") {
+      const report = state.exit_ip_info?.ip === state.proxy_ip ? state.exit_ip_info : null;
+      const info = report ? [report.owner, report.asn, ipTypeLabel(report)].filter(Boolean) : [];
+      note = ["实际出口 IP " + state.proxy_ip, ...info].join(" · ");
+    }
+  } else if (state.active_openvpn_node_id && state.proxy_ok === false) {
+    title = "出口异常"; tone = "error"; note = state.proxy_error || "可在管理中的网关自检查看连通性。";
+  } else if (state.connection_enabled === false) {
+    title = "已断开"; note = "选择一个可用节点即可重新连接。";
+  } else if (["fetching", "testing"].includes(state.scan_phase)) {
+    title = "正在准备代理"; tone = "busy"; note = "首个节点通过检测后会自动连接。";
+  } else if (!nodes.some(node => node.probe_status === "available")) {
+    note = "等待可用节点。";
   }
-  setHtmlIfChanged(activeCardContainer, activeCardHtml);
+  $("active_node_card").dataset.tone = tone;
+  setText($("connection_status"), title);
+  setText($("connection_node"), tunnelNode ? `${translateCountry(tunnelNode.country)} · ${nodeAddress(tunnelNode)}` : "—");
+  setText($("local_proxy"), state.local_proxy || "—");
+  $("disconnect_btn").hidden = !tunnelNode && !state.is_connecting;
+  $("disconnect_btn").disabled = disconnectInFlight;
+  setText($("connection_note"), note);
+  $("connection_note").hidden = !note;
+}
 
-  const shown = getFilteredNodes();
-  
-  if ($("total")) $("total").textContent = nodes.length; 
-  if ($("target")) $("target").textContent = state.target_valid_nodes || 3;
-  if ($("active")) $("active").textContent = activeNode ? 1 : 0; 
-  
-  const statusMessage = state.last_check_message || "";
-  const activeNodeInfo = activeNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(translateCountry(activeNode.country))} (${esc(activeNode.id)})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
-  const localProxy = state.local_proxy || `http://127.0.0.1:${state.proxy_port || 7928}`;
-  if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${esc(localProxy)} | 活动节点：${activeNodeInfo} | 状态：${esc(statusMessage)}`; }
-  
+function renderScan() {
+  const available = nodes.filter(n => n.active || n.probe_status === "available").length;
+  const failed = nodes.filter(n => !n.active && n.probe_status === "unavailable").length;
+  const checked = available + failed;
+  const fetching = state.scan_phase === "fetching";
+  const label = fetching ? "正在获取订阅节点…" : `已检测 ${checked}/${nodes.length} · 可用 ${available} · 不可用 ${failed}`;
+  setText($("scan_label"), label);
+  const progress = $("scan_progress");
+  progress.hidden = !fetching && (!nodes.length || checked === nodes.length);
+  if (fetching) progress.removeAttribute("value");
+  else { progress.max = nodes.length || 1; progress.value = checked; }
+  const messages = [];
+  if (["paused", "error", "empty"].includes(state.scan_phase) && state.scan_message) messages.push(state.scan_message);
+  if (state.discovery_countries?.length) messages.push(`订阅范围 ${state.discovery_countries.join("、")}（管理中可更改）`);
+  setText($("scan_note"), messages.join(" · "));
+  $("scan_note").hidden = !messages.length;
+}
+
+function render() {
+  const versionLabel = state.app_version_label || "AimiliVPN";
+  setText($("current_version_label"), versionLabel);
+  setText($("deployment_mode_label"), `${state.deployment_mode_label || "Python 源码"}部署 · 更新通道 main`);
+  renderConnection(nodes.find(n => n.active));
+  renderScan();
+  renderList();
+  if (activeModalId === "node_modal") renderNodeDetail();
+  renderGatewayProbe();
+}
+
+function renderGatewayProbe() {
+  if (gatewayProbeInFlight) return;
   // Update proxy test status card based on background checks
   const pBadge = $("proxy_status_badge");
   const pIpVal = $("proxy_ip_val");
@@ -5149,90 +4426,120 @@ function render(){
     }
   }
 
-  updateFavPanelUI();
-
-  // Pagination calculation
-  const totalPages = Math.ceil(shown.length / pageSize) || 1;
-  const paginationContainer = $("pagination_container");
-  if (paginationContainer) paginationContainer.style.display = totalPages > 1 ? "flex" : "none";
-  if (currentPage > totalPages) currentPage = totalPages;
-  if (currentPage < 1) currentPage = 1;
-  
-  const startIndex = (currentPage - 1) * pageSize;
-  const endIndex = Math.min(startIndex + pageSize, shown.length);
-  currentPageNodes = shown.slice(startIndex, endIndex);
-
-  // Render table rows
-  let rowsHtml = "";
-  if (currentPageNodes.length === 0) {
-    rowsHtml = `<tr><td colspan="7" style="text-align: center; color: var(--text-secondary); padding: 40px 0;">未找到符合过滤条件的备选节点。</td></tr>`;
-  } else {
-    rowsHtml = currentPageNodes.map(n=>{
-      if (!n) return '';
-      const isCurrentlyActive = activeNode && n.id === activeNode.id;
-      const isPending = Boolean(state.is_connecting && state.pending_node_id === n.id);
-      const rowClass = isCurrentlyActive ? 'class="active-row"' : '';
-      
-      const badgeClass = isCurrentlyActive ? 'available' : (isPending ? 'testing' : (n.probe_status || 'not_checked'));
-      const badgeText = isCurrentlyActive ? '<span class="badge-pulse"></span>已连接' : (isPending ? '<span class="badge-pulse"></span>切换中' : translateStatus(n.probe_status));
-      const latencyText = nodeLatencyHtml(n);
-      const displayLocation = n.location || translateCountry(n.country) || "-";
-      const flag = countryFlag(n.geo_country_short || n.country_short);
-      const locationTitle = n.location
-        ? `IP 推测位置：${displayLocation}；节点申报国家：${translateCountry(n.country)}`
-        : `节点申报国家：${translateCountry(n.country)}`;
-      const ipTypeTitle = `${translateIpType(n.ip_type)} · 置信度：${translateConfidence(n.ip_type_confidence)} · 来源：${(n.ip_type_sources || []).join(" + ") || "未知"}`;
-      
-      const isTesting = testingNodeIds.has(n.id) || n.probe_status === "testing";
-      const testSpinner = `<svg style="animation: spin 1s linear infinite; width: 12px; height: 12px; display: inline-block; margin-right: 4px; vertical-align: middle;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-opacity="0.2" fill="none"></circle><path d="M4 12a8 8 0 018-8" stroke="currentColor" fill="none"></path></svg>`;
-      const testBtnText = isTesting ? `${testSpinner}检测中` : '检测';
-      const testBtn = `<button class="test-btn" data-node-id="${esc(n.id)}" ${isTesting ? 'disabled' : ''} onclick="testNode(this, '${esc(n.id)}', event)">${testBtnText}</button>`;
-      
-      // Connect button is disabled if probe status is "unavailable" and not already active, or if we are already connecting
-      // Connect button is disabled if probe status is "unavailable" and not already active, or if we are already connecting
-      const isUnavailable = n.probe_status === "unavailable";
-      const connectBtn = isCurrentlyActive 
-        ? `<button class="connect-btn" disabled style="background: var(--success-gradient); color: white; cursor: default; opacity: 1;">已连接</button>`
-        : `<button class="connect-btn" ${(isUnavailable || isTesting || state.is_connecting) ? 'disabled style="opacity:0.3; cursor:not-allowed;"' : ''} onclick="connectNode('${esc(n.id)}')">${isPending ? '切换中' : '切换'}</button>`;
-      
-      const favoriteIds = Array.isArray(state.favorite_node_ids) ? state.favorite_node_ids : [];
-      const isFav = favoriteIds.includes(n.id);
-      const favoriteBusy = favoriteRequestIds.has(n.id);
-      const favBtn = isFav 
-        ? `<button class="test-btn" ${favoriteBusy ? "disabled" : ""} style="color: var(--warning); border-color: rgba(245, 158, 11, 0.4); padding: 0 8px; height: 30px;" onclick="toggleFavorite('${esc(n.id)}', event)">${favoriteBusy ? "处理中" : "★ 已收藏"}</button>`
-        : `<button class="test-btn" ${favoriteBusy ? "disabled" : ""} style="color: var(--text-secondary); border-color: var(--border-color); padding: 0 8px; height: 30px;" onclick="toggleFavorite('${esc(n.id)}', event)">${favoriteBusy ? "处理中" : "☆ 收藏"}</button>`;
-
-      return `<tr ${rowClass}>
-        <td><span class="badge ${badgeClass}">${badgeText}</span></td>
-        <td class="mono" style="white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis;" title="${esc(n.ip||n.remote_host)}:${n.remote_port||""}">${esc(n.ip||n.remote_host)}:${n.remote_port||""}</td>
-        <td style="white-space: nowrap;">${latencyText}</td>
-        <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${esc(locationTitle)}">${flag ? `<span aria-hidden="true">${esc(flag)}</span> ` : ""}${esc(displayLocation)}</td>
-        <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${esc(n.owner||n.as_name||"-")}">${esc(n.owner||n.as_name||"-")}</td>
-        <td style="white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis;" title="${esc(ipTypeTitle)}">${esc(translateIpType(n.ip_type))}</td>
-        <td>
-          <div class="table-actions">
-            ${testBtn}
-            ${favBtn}
-            ${connectBtn}
-          </div>
-        </td>
-      </tr>`;
-    }).join("");
-  }
-  setHtmlIfChanged($("rows"), rowsHtml);
-
-  // Render pagination controls
-  $("page_start").textContent = shown.length > 0 ? startIndex + 1 : 0;
-  $("page_end").textContent = endIndex;
-  $("filtered_count").textContent = shown.length;
-  $("current_page_val").textContent = currentPage;
-  $("total_pages_val").textContent = totalPages;
-  
-  $("btn_first_page").disabled = currentPage === 1;
-  $("btn_prev_page").disabled = currentPage === 1;
-  $("btn_next_page").disabled = currentPage === totalPages;
-  $("btn_last_page").disabled = currentPage === totalPages;
 }
+
+function createNodeRow(id) {
+  const row = document.createElement("tr");
+  row.dataset.nodeId = id;
+  row.innerHTML = `<td><button type="button" class="node-link" data-action="detail" aria-haspopup="dialog"><span class="node-name"></span><span class="node-address"></span></button></td>
+    <td><span class="badge"></span></td><td></td><td><button type="button" class="switch-btn" data-action="connect">切换</button><span class="current-marker" hidden>—</span></td>`;
+  return row;
+}
+
+function updateNodeRow(row, node) {
+  const pending = state.is_connecting && state.pending_node_id === node.id;
+  const testing = testingNodeIds.has(node.id) || node.probe_status === "testing";
+  const status = pending || testing ? "testing" : node.probe_status || "not_checked";
+  const country = translateCountry(node.country) || node.country_short;
+  const address = nodeAddress(node);
+  const detail = row.querySelector(".node-link");
+  const badge = row.querySelector(".badge");
+  const connect = row.querySelector(".switch-btn");
+  const name = (state.favorite_node_ids || []).includes(node.id) ? `${country} ★` : country;
+  setText(detail.firstElementChild, name);
+  setText(detail.lastElementChild, address);
+  detail.setAttribute("aria-label", `查看${country}节点 ${address} 的详情`);
+  row.classList.toggle("active-row", Boolean(node.active));
+  badge.className = "badge " + (node.active ? "available" : status);
+  setText(badge, node.active ? "已连接" : pending ? "切换中" : translateStatus(status));
+  setHtmlIfChanged(row.cells[2], nodeLatencyHtml(node));
+  connect.disabled = node.active || status !== "available" || state.is_connecting;
+  connect.hidden = Boolean(node.active);
+  connect.nextElementSibling.hidden = !node.active;
+  connect.setAttribute("aria-label", `切换到${country}节点 ${address}`);
+}
+
+// Keep button identity across snapshots so unrelated probe results do not interrupt keyboard use.
+function renderRows(page, emptyMessage) {
+  const body = $("rows");
+  const previous = new Map(Array.from(body.rows, row => [row.dataset.nodeId, row]));
+  const focused = body.contains(document.activeElement) ? document.activeElement : null;
+  const focusRow = focused?.closest("tr");
+  for (const [index, node] of page.entries()) {
+    const row = previous.get(node.id) || createNodeRow(node.id);
+    previous.delete(node.id);
+    updateNodeRow(row, node);
+    if (row !== body.rows[index]) body.insertBefore(row, body.rows[index] || null);
+  }
+  if (!page.length) {
+    const empty = previous.get(undefined) || body.insertRow();
+    previous.delete(undefined);
+    const cell = empty.cells[0] || empty.insertCell();
+    cell.colSpan = 4; cell.className = "empty-row";
+    setText(cell, emptyMessage);
+  }
+  previous.forEach(row => row.remove());
+  if (focused && (document.activeElement !== focused || focused.disabled || focused.hidden)) {
+    const fallback = focusRow?.isConnected ? focusRow.querySelector(".node-link") : $("node_list_heading");
+    (focused.isConnected && !focused.disabled && !focused.hidden ? focused : fallback).focus({preventScroll: true});
+  }
+}
+
+function renderList() {
+  const shown = getFilteredNodes();
+  const filterCount = Number(listCountries.size > 0) + Number($("status_filter").value !== "all")
+    + Number(Boolean($("ip_type_filter").value)) + Number($("favorites_only").checked);
+  setText($("filters_btn"), filterCount ? `筛选 (${filterCount})` : "筛选");
+  $("filters_btn").classList.toggle("has-filters", Boolean(filterCount));
+  $("clear_filters").hidden = !filterCount;
+  setText($("node_count"), filterCount ? `${shown.length} / ${nodes.length}` : String(nodes.length));
+  const totalPages = Math.ceil(shown.length / pageSize) || 1;
+  currentPage = Math.max(1, Math.min(currentPage, totalPages));
+  const start = (currentPage - 1) * pageSize;
+  const end = Math.min(start + pageSize, shown.length);
+  let empty = "暂无候选节点，可尝试更新节点。";
+  if (nodes.length) empty = "没有符合当前筛选的节点。";
+  else if (state.scan_phase === "fetching") empty = "正在获取订阅节点…";
+  renderRows(shown.slice(start, end), empty);
+  $("pagination_container").hidden = totalPages <= 1;
+  setText($("page_range"), `第 ${shown.length ? start + 1 : 0}–${end} 条，共 ${shown.length} 条`);
+  setText($("page_number"), `${currentPage} / ${totalPages}`);
+  $("btn_first_page").disabled = $("btn_prev_page").disabled = currentPage === 1;
+  $("btn_last_page").disabled = $("btn_next_page").disabled = currentPage === totalPages;
+}
+
+$("rows").addEventListener("click", event => {
+  const button = event.target.closest("button[data-action]");
+  if (!button || button.disabled) return;
+  const id = button.closest("tr").dataset.nodeId;
+  if (button.dataset.action === "connect") { connectNode(id); return; }
+  detailNodeId = id;
+  renderNodeDetail();
+  showModal("node_modal");
+});
+
+function renderNodeDetail() {
+  const n = nodes.find(node => node.id === detailNodeId);
+  const favorite = (state.favorite_node_ids || []).includes(detailNodeId);
+  const busy = testingNodeIds.has(detailNodeId) || n?.probe_status === "testing";
+  const facts = n ? [
+    ["节点申报国家", translateCountry(n.country)], ["节点入口", nodeAddress(n)],
+    ["状态", n.active ? "已连接" : translateStatus(busy ? "testing" : n.probe_status)],
+    ["本机实测", n.latency_ms > 0 ? `${n.latency_ms} ms` : "暂无"],
+    ["IP 位置", n.location], ["运营商", n.owner || n.as_name], ["ASN", n.asn], ["IP 类型", ipTypeLabel(n)],
+    ["查询来源", (n.ip_type_sources || []).join("、")],
+    ["查询说明", n.ip_type_reason === "last_known_metadata" ? "暂时无法查询，以上为上次的归属资料。" : ""],
+    ["检测结果", n.probe_message],
+  ] : [["状态", "节点已移出本轮订阅"]];
+  setHtmlIfChanged($("node_detail"), facts.filter(([, value]) => value && value !== "-").map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join(""));
+  $("detail_favorite").disabled = !n || favoriteRequestIds.has(detailNodeId);
+  $("detail_favorite").setAttribute("aria-pressed", String(favorite));
+  setText($("detail_favorite"), favorite ? "取消收藏" : "收藏节点");
+  $("detail_test").disabled = !n || busy || n.active || state.maintenance_running || state.is_connecting;
+  setText($("detail_test"), busy ? "检测中…" : "复测节点");
+}
+$("detail_favorite").onclick = event => toggleFavorite(detailNodeId, event);
+$("detail_test").onclick = () => testNode(detailNodeId);
 
 // Hook up page buttons events
 $("btn_first_page").onclick = () => { currentPage = 1; render(); };
@@ -5249,8 +4556,7 @@ $("btn_last_page").onclick = () => {
   render();
 };
 
-async function testNode(btn, id, event){
-  if (event) event.stopPropagation();
+async function testNode(id) {
   if (testingNodeIds.has(id)) return;
   testingNodeIds.add(id);
   render();
@@ -5262,12 +4568,7 @@ async function testNode(btn, id, event){
       body: JSON.stringify({ id })
     }, 45000);
     const result = await readJsonResponse(response, "节点检测失败");
-    if (result.ok && result.node) {
-      const idx = nodes.findIndex(n => n && n.id === id);
-      if (idx !== -1) {
-        nodes[idx] = result.node;
-      }
-    }
+    if (result.ok && result.node) await load();
   } catch (e) {
     alert("节点检测失败: " + (e.message || "未知错误"));
   } finally {
@@ -5301,16 +4602,15 @@ async function toggleFavorite(id, event) {
   }
 }
 
-let pollInterval = null;
-let refreshPollInterval = null;
-let refreshPollInFlight = false;
-let connectionPollInFlight = false;
+let snapshotRevision = "";
 let nodesRequestPromise = null;
 
-async function fetchNodesSnapshot() {
+async function fetchNodesSnapshot(watch = false) {
   if (nodesRequestPromise) return nodesRequestPromise;
   const request = (async () => {
-    const response = await fetchWithTimeout("./api/nodes", { cache: "no-store" }, 20000);
+    const query = watch && snapshotRevision ? "?after=" + encodeURIComponent(snapshotRevision) : "";
+    const response = await fetchWithTimeout("./api/nodes" + query, { cache: "no-store" }, 20000);
+    if (response.status === 401) window.location.reload();
     if (!response.ok) throw new Error(`节点状态请求失败 (${response.status})`);
     return response.json();
   })();
@@ -5323,6 +4623,7 @@ async function fetchNodesSnapshot() {
 }
 
 function applyNodesSnapshot(data) {
+  snapshotRevision = data.revision || "";
   const nextNodes = Array.isArray(data && data.nodes) ? data.nodes : [];
   const nextState = data && data.state ? data.state : {};
   const signature = JSON.stringify([nextNodes, nextState]);
@@ -5331,79 +4632,24 @@ function applyNodesSnapshot(data) {
   lastNodesSnapshotSignature = signature;
   nodes = nextNodes;
   state = nextState;
-  stableSortNodes();
+  if (state.maintenance_running) refreshButtonBusy("正在检测节点…");
+  else refreshButtonIdle();
   updateCountryFilter();
   render();
   return true;
 }
 
-function refreshButtonBusy(message = "正在后台更新...") {
-  const btn = $("refresh");
-  if (!btn) return;
-  btn.disabled = true;
-  btn.innerHTML = `<svg style="animation: spin 1s linear infinite; width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H18.5" /></svg>${esc(message)}`;
+function refreshButtonBusy(message = "正在更新…") {
+  $("refresh").disabled = true;
+  setText($("refresh"), message);
 }
-
 function refreshButtonIdle() {
-  const btn = $("refresh");
-  if (!btn) return;
-  btn.disabled = false;
-  btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H18.5" /></svg>更新节点`;
-}
-
-function startRefreshPolling() {
-  if (refreshPollInterval) clearInterval(refreshPollInterval);
-  refreshButtonBusy("正在检测节点...");
-  refreshPollInterval = setInterval(async () => {
-    if (refreshPollInFlight || !isPageVisible()) return;
-    refreshPollInFlight = true;
-    try {
-      const data = await fetchNodesSnapshot();
-      applyNodesSnapshot(data);
-
-      if (!state.maintenance_running) {
-        clearInterval(refreshPollInterval);
-        refreshPollInterval = null;
-        refreshButtonIdle();
-      }
-    } catch (pe) {
-      clearInterval(refreshPollInterval);
-      refreshPollInterval = null;
-      refreshButtonIdle();
-    } finally {
-      refreshPollInFlight = false;
-    }
-  }, 1000);
-}
-
-function startConnectionPolling() {
-  if (pollInterval) clearInterval(pollInterval);
-  pollInterval = setInterval(async () => {
-    if (connectionPollInFlight || !isPageVisible()) return;
-    connectionPollInFlight = true;
-    try {
-      const data = await fetchNodesSnapshot();
-      applyNodesSnapshot(data);
-      
-      if (!state.is_connecting && !state.maintenance_running) {
-        clearInterval(pollInterval);
-        pollInterval = null;
-        try {
-          await fetchWithTimeout("./api/test_proxy", { method: "POST" }, 45000);
-        } catch(pe){}
-        load();
-      }
-    } catch(pe) {
-      clearInterval(pollInterval);
-      pollInterval = null;
-      load();
-    } finally {
-      connectionPollInFlight = false;
-    }
-  }, 1000);
+  $("refresh").disabled = false;
+  setText($("refresh"), "更新节点");
 }
 
 async function connectNode(id){
+  if (state.is_connecting || testingNodeIds.has(id) || !nodes.some(n => n.id === id && n.probe_status === "available" && !n.active)) return;
   state.is_connecting = true;
   state.pending_node_id = id;
   state.active_node_latency = "正在连接";
@@ -5416,16 +4662,11 @@ async function connectNode(id){
       headers:{"Content-Type":"application/json"},
       body:JSON.stringify({id})
     }, 180000);
-    startConnectionPolling();
     const r = await request;
     const result = await readJsonResponse(r, "连接请求失败");
     if (!result.ok) {
       if (!result.cancelled) {
         alert("连接失败: " + (result.error || "未知错误"));
-      }
-      if (pollInterval) {
-        clearInterval(pollInterval);
-        pollInterval = null;
       }
       state.is_connecting = false;
       state.pending_node_id = "";
@@ -5434,10 +4675,6 @@ async function connectNode(id){
     }
   } catch(e) {
     alert("连接请求错误: " + (e.message || "未知错误"));
-    if (pollInterval) {
-      clearInterval(pollInterval);
-      pollInterval = null;
-    }
     state.is_connecting = false;
     state.pending_node_id = "";
     try {
@@ -5457,10 +4694,7 @@ async function disconnectNode(){
     const response = await fetchWithTimeout("./api/disconnect", { method: "POST" }, 60000);
     const result = await readJsonResponse(response, "断开连接失败");
     if (result.ok) {
-      try {
-        await fetchWithTimeout("./api/test_proxy", { method: "POST" }, 45000);
-      } catch(pe){}
-      load();
+      await load();
     } else {
       alert("断开连接失败: " + (result.error || "未知错误"));
     }
@@ -5480,11 +4714,6 @@ async function load(){
   const d = await fetchNodesSnapshot();
   applyNodesSnapshot(d);
 
-  if (state.maintenance_running) {
-    startRefreshPolling();
-  } else if (state.is_connecting) {
-    startConnectionPolling();
-  }
 }
 $("country_filter_button").onclick = event => {
   event.stopPropagation();
@@ -5500,36 +4729,62 @@ document.addEventListener("keydown", event => {
     if (wasOpen) $("country_filter_button").focus();
   }
 });
-$("ip_type_filter").onchange=()=>{ currentPage = 1; render(); };
-$("status_filter").onchange=()=>{ currentPage = 1; render(); };
-
-$("refresh").onclick=async()=>{
-  refreshButtonBusy("正在启动更新...");
-  try{
-    const response = await fetchWithTimeout("./api/refresh_nodes",{
-      method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({
-        discovery_countries: Array.from(selectedDiscoveryCountries).sort()
-      })
-    }, 25000);
-    const result = await readJsonResponse(response, "节点更新启动失败");
-    if (!response.ok || !result.ok) {
-      throw new Error(result.error || "节点更新启动失败");
-    }
-    state.discovery_countries = Array.isArray(result.discovery_countries)
-      ? result.discovery_countries
-      : Array.from(selectedDiscoveryCountries);
-    discoveryCountriesDirty = false;
-    await load();
-    startRefreshPolling();
-  }
-  catch(e){
-    refreshButtonIdle();
-    alert("更新节点失败: " + (e.message || "未知错误"));
-  }
+for (const id of ["ip_type_filter", "status_filter", "favorites_only"]) {
+  $(id).onchange = () => { currentPage = 1; renderList(); };
+}
+$("filters_btn").onclick = () => {
+  const opening = $("list_filters").hidden;
+  $("list_filters").hidden = !opening;
+  $("filters_btn").setAttribute("aria-expanded", String(opening));
+  if (!opening) setCountryFilterOpen(false);
 };
+$("clear_filters").onclick = () => {
+  $("ip_type_filter").value = "";
+  $("status_filter").value = "all";
+  $("favorites_only").checked = false;
+  clearCountryFilter();
+  $("filters_btn").focus();
+};
+
+async function requestRefresh(payload) {
+  const response = await fetchWithTimeout("./api/refresh_nodes", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+  }, 25000);
+  const result = await readJsonResponse(response, "节点更新启动失败");
+  if (!result.ok) throw new Error(result.error || "节点更新启动失败");
+  return result;
+}
+$("refresh").onclick = async () => {
+  refreshButtonBusy();
+  try { await requestRefresh({}); await load(); }
+  catch (error) { alert("更新节点失败：" + error.message); }
+  finally { if (!state.maintenance_running) refreshButtonIdle(); }
+};
+function openScopeModal() {
+  $("scope_codes").value = (state.discovery_countries || []).join(", ");
+  $("scope_feedback").textContent = "";
+  showModal("scope_modal", "#scope_codes");
+}
+$("scope_form").onsubmit = async event => {
+  event.preventDefault();
+  const codes = [...new Set($("scope_codes").value.trim().toUpperCase().split(/[\s,，]+/).filter(Boolean))];
+  if (!codes.every(code => /^[A-Z]{2}$/.test(code))) {
+    $("scope_feedback").textContent = "每个国家代码都应为两个英文字母。";
+    $("scope_codes").focus();
+    return;
+  }
+  $("scope_save").disabled = true;
+  try {
+    const result = await requestRefresh({discovery_countries: codes});
+    $("scope_feedback").textContent = result.message || "已保存订阅范围。";
+    await load();
+  } catch (error) { $("scope_feedback").textContent = error.message; }
+  finally { $("scope_save").disabled = false; }
+};
+let gatewayProbeInFlight = false;
 $("btn_test_proxy").onclick = async () => {
+  if (gatewayProbeInFlight) return;
+  gatewayProbeInFlight = true;
   const btn = $("btn_test_proxy");
   const badge = $("proxy_status_badge");
   const ipVal = $("proxy_ip_val");
@@ -5564,16 +4819,11 @@ $("btn_test_proxy").onclick = async () => {
     ipVal.textContent = "-";
     latVal.innerHTML = `<span class="latency-val latency-poor" style="margin-left:8px; font-size:11px;">请求出错</span>`;
   } finally {
+    gatewayProbeInFlight = false;
     btn.disabled = false;
     btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg> 测试代理`;
   }
 };
-
-// Admin dropdown toggle & GitHub dropdown toggle
-const adminBtn = $("admin_btn");
-const adminDropdown = $("admin_dropdown");
-const githubBtn = $("github_btn");
-const githubDropdown = $("github_dropdown");
 
 async function checkForUpdate(event) {
   if (event) event.stopPropagation();
@@ -5583,6 +4833,7 @@ async function checkForUpdate(event) {
   if (!button || !statusBox) return;
 
   button.disabled = true;
+  statusBox.hidden = false;
   statusBox.className = "update-check-status";
   statusBox.textContent = "正在连接 GitHub 检查最新正式版...";
   try {
@@ -5611,123 +4862,23 @@ async function checkForUpdate(event) {
   }
 }
 
-if (adminBtn && adminDropdown) {
-  adminBtn.onclick = (e) => {
-    e.stopPropagation();
-    const isShow = adminDropdown.style.display === "block";
-    adminDropdown.style.display = isShow ? "none" : "block";
-    adminBtn.setAttribute("aria-expanded", isShow ? "false" : "true");
-    if (githubDropdown) {
-      githubDropdown.style.display = "none";
-      if (githubBtn) githubBtn.setAttribute("aria-expanded", "false");
-    }
-  };
+function setAdminMenu(open) {
+  $("admin_dropdown").hidden = !open;
+  $("admin_btn").setAttribute("aria-expanded", String(open));
 }
-
-if (githubBtn && githubDropdown) {
-  githubBtn.onclick = (e) => {
-    e.stopPropagation();
-    const isShow = githubDropdown.style.display === "block";
-    githubDropdown.style.display = isShow ? "none" : "block";
-    githubBtn.setAttribute("aria-expanded", isShow ? "false" : "true");
-    if (adminDropdown) {
-      adminDropdown.style.display = "none";
-      if (adminBtn) adminBtn.setAttribute("aria-expanded", "false");
-    }
-  };
-  githubDropdown.onclick = event => event.stopPropagation();
-}
-
-document.addEventListener("click", () => {
-  if (adminDropdown) adminDropdown.style.display = "none";
-  if (githubDropdown) githubDropdown.style.display = "none";
-  if (adminBtn) adminBtn.setAttribute("aria-expanded", "false");
-  if (githubBtn) githubBtn.setAttribute("aria-expanded", "false");
+$("admin_btn").onclick = () => setAdminMenu($("admin_dropdown").hidden);
+$("admin_menu").addEventListener("focusout", event => {
+  if (!$("admin_menu").contains(event.relatedTarget)) setAdminMenu(false);
 });
-
+document.addEventListener("click", event => {
+  if (!$("admin_menu").contains(event.target)) setAdminMenu(false);
+});
 document.addEventListener("keydown", event => {
-  if (event.key !== "Escape") return;
-  const githubWasOpen = githubBtn && githubBtn.getAttribute("aria-expanded") === "true";
-  const adminWasOpen = adminBtn && adminBtn.getAttribute("aria-expanded") === "true";
-  if (adminDropdown) adminDropdown.style.display = "none";
-  if (githubDropdown) githubDropdown.style.display = "none";
-  if (adminBtn) adminBtn.setAttribute("aria-expanded", "false");
-  if (githubBtn) githubBtn.setAttribute("aria-expanded", "false");
-  if (githubWasOpen && githubBtn) githubBtn.focus();
-  else if (adminWasOpen && adminBtn) adminBtn.focus();
+  if (event.key === "Escape" && !$("admin_dropdown").hidden) {
+    setAdminMenu(false);
+    $("admin_btn").focus();
+  }
 });
-
-let showFavoritesOnly = false;
-
-function toggleFavoritesView() {
-  showFavoritesOnly = !showFavoritesOnly;
-  currentPage = 1;
-  render();
-}
-
-function updateFavPanelUI() {
-  const panel = $("favorites_panel");
-  if (!panel) return;
-  panel.style.display = showFavoritesOnly ? "block" : "none";
-  
-  const btn = $("btn_favorites");
-  if (btn) {
-    if (showFavoritesOnly) {
-      btn.classList.add("active");
-    } else {
-      btn.classList.remove("active");
-    }
-  }
-
-  if (showFavoritesOnly && state) {
-    const favRoutingBtn = $("btn_toggle_fav_routing");
-    if (favRoutingBtn) {
-      if (state.routing_mode === "favorites") {
-        favRoutingBtn.textContent = "禁用仅用收藏出站";
-        favRoutingBtn.style.background = "var(--danger-gradient)";
-        favRoutingBtn.style.borderColor = "transparent";
-        favRoutingBtn.style.color = "#ffffff";
-        favRoutingBtn.style.boxShadow = "0 0 12px rgba(244, 63, 94, 0.3)";
-      } else {
-        favRoutingBtn.textContent = "启用仅用收藏出站";
-        favRoutingBtn.style.background = "rgba(255,255,255,0.03)";
-        favRoutingBtn.style.borderColor = "var(--border-color)";
-        favRoutingBtn.style.color = "var(--text-primary)";
-        favRoutingBtn.style.boxShadow = "none";
-      }
-    }
-  }
-}
-
-async function toggleFavRouting() {
-  if (!state) return;
-  const newMode = state.routing_mode === "favorites" ? "auto" : "favorites";
-  
-  state.routing_mode = newMode;
-  updateFavPanelUI();
-  
-  try {
-    const res = await fetchWithTimeout("./api/update_routing", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        routing_mode: newMode,
-        force_country: state.force_country || "",
-        routing_ip_type: state.routing_ip_type || "all"
-      })
-    }, 25000);
-    const data = await readJsonResponse(res, "更新出站路由设置失败");
-    if (res.ok && data.ok) {
-      load();
-    } else {
-      alert("更新出站路由设置失败: " + (data.error || "未知错误"));
-      load();
-    }
-  } catch (err) {
-    alert("连接服务器失败，请稍后重试");
-    load();
-  }
-}
 
 function selectOptionCard(groupName, value) {
   if (groupName === 'routing_mode') {
@@ -5775,31 +4926,14 @@ function handleRoutingModeChange(mode) {
   const countryGroup = $("net_force_country_group");
   const warningDiv = $("net_routing_warning");
   
-  if (mode === "fixed_region") {
-    countryGroup.style.display = "block";
-    warningDiv.style.color = "var(--warning)";
-    warningDiv.style.background = "rgba(245, 158, 11, 0.1)";
-    warningDiv.style.border = "1px solid rgba(245, 158, 11, 0.2)";
-    warningDiv.innerHTML = `⚠️ <strong>固定地区</strong>：限制仅连接选定国家的节点，且后台仅并发测速该国家的节点。如果该国的所有可用节点都失效，会造成代理中断且<strong>绝不自动切换到其他国家</strong>的节点。`;
-  } else if (mode === "favorites") {
-    countryGroup.style.display = "none";
-    warningDiv.style.color = "var(--warning)";
-    warningDiv.style.background = "rgba(245, 158, 11, 0.1)";
-    warningDiv.style.border = "1px solid rgba(245, 158, 11, 0.2)";
-    warningDiv.innerHTML = `⚠️ <strong>仅用收藏</strong>：只连接和切换您收藏的节点。如果所有收藏的节点均失效，系统不会自动切换到未收藏的节点。请确保收藏列表中有足够多且可用的节点。`;
-  } else if (mode === "fixed_ip") {
-    countryGroup.style.display = "none";
-    warningDiv.style.color = "var(--warning)";
-    warningDiv.style.background = "rgba(245, 158, 11, 0.1)";
-    warningDiv.style.border = "1px solid rgba(245, 158, 11, 0.2)";
-    warningDiv.innerHTML = `⚠️ <strong>固定IP</strong>：锁定当前连接的节点。不管该节点是否失效，系统都绝不自动切换至其他IP；如果节点由于网络故障失效，会造成代理中断（但如果OpenVPN连接意外退出，脚本将尝试为您在后台重新拉起连接同一IP）。<br><strong>提示</strong>：您可以在主页节点列表中直接点击“连接”按钮来选择并锁定不同的IP节点。`;
-  } else {
-    countryGroup.style.display = "none";
-    warningDiv.style.color = "var(--text-secondary)";
-    warningDiv.style.background = "rgba(255, 255, 255, 0.02)";
-    warningDiv.style.border = "1px solid rgba(255, 255, 255, 0.05)";
-    warningDiv.innerHTML = `ℹ️ <strong>自动配置</strong>：全自动测试并选择最佳IP。在使用过程中，如果当前连接节点没有失效，将不再更换IP；如果当前节点失效，系统将立刻秒级自动漂移到其他最快的可用节点。`;
-  }
+  countryGroup.style.display = mode === "fixed_region" ? "block" : "none";
+  const explanations = {
+    auto: "当前节点失效时，自动连接其他可用节点。",
+    favorites: "只连接收藏的节点。所有收藏都不可用时，代理会中断。",
+    fixed_region: "只连接所选国家的节点。该国节点均不可用时，代理会中断。",
+    fixed_ip: "锁定当前节点。节点失效时会尝试重连同一节点。"
+  };
+  warningDiv.textContent = explanations[mode] || explanations.auto;
 }
 
 function populateRoutingCountries() {
@@ -5845,7 +4979,6 @@ function openCredentialsModal() {
     $("cred_suffix").value = state.secret_path || "";
   }
   showModal("credentials_modal", "#cred_username");
-  $("admin_dropdown").style.display = "none";
 }
 
 function closeCredentialsModal() {
@@ -5948,6 +5081,8 @@ function openNetworkModal() {
   $("network_error").style.display = "none";
   $("network_success").style.display = "none";
   $("network_form").reset();
+  $("network_submit_btn").disabled = false;
+  $("network_submit_btn").textContent = "保存修改";
   
   if (state) {
     $("net_proxy_port").value = state.proxy_port || 7928;
@@ -5960,7 +5095,6 @@ function openNetworkModal() {
   
   populateRoutingCountries();
   showModal("network_modal", "#net_proxy_port");
-  $("admin_dropdown").style.display = "none";
 }
 
 function closeNetworkModal() {
@@ -6054,14 +5188,6 @@ async function saveNetwork(e) {
 
 
 
-function openVpsModal() {
-  showModal("vps_recommend_modal");
-}
-
-function closeVpsModal() {
-  hideModal("vps_recommend_modal");
-}
-
 async function logoutAdmin() {
   try {
     const res = await fetchWithTimeout("./api/logout", { method: "POST" }, 20000);
@@ -6076,29 +5202,34 @@ async function logoutAdmin() {
   }
 }
 
-// 页面加载时自动初始化数据
-load().catch(error => console.error("初始化节点数据失败", error));
-
-// 每 10 秒在前台空闲时自动更新节点与状态，无需手动刷新页面
+// One authenticated long poll per visible tab. Each completed probe wakes it immediately.
 let backgroundPollInFlight = false;
-setInterval(async () => {
+let watchTimer;
+async function watchNodes() {
+  clearTimeout(watchTimer);
   if (backgroundPollInFlight || !isPageVisible()) return;
-  if (typeof state !== "undefined" && !state.is_connecting && !state.maintenance_running && (!testingNodeIds || !testingNodeIds.size)) {
-    backgroundPollInFlight = true;
-    try {
-      const data = await fetchNodesSnapshot();
-      applyNodesSnapshot(data);
-    } catch(e) {
-    } finally {
-      backgroundPollInFlight = false;
-    }
+  backgroundPollInFlight = true;
+  let delay = 150;
+  try {
+    const snapshot = await fetchNodesSnapshot(true);
+    if (!applyNodesSnapshot(snapshot)) renderScan();
+    if (!snapshotRevision) delay = 1000;
+  } catch (error) {
+    setText($("scan_note"), "无法同步节点状态，正在重试…");
+    $("scan_note").hidden = false;
+    if (!snapshotRevision) setText($("connection_status"), "等待面板响应");
+    delay = 2000;
+  } finally {
+    backgroundPollInFlight = false;
+    if (isPageVisible()) watchTimer = setTimeout(watchNodes, delay);
   }
-}, 10000);
+}
+document.addEventListener("visibilitychange", watchNodes);
+watchNodes();
 let gatewayPollInterval = null;
 let gatewayRequestInFlight = false;
 
 function openGatewayModal() {
-  $("admin_dropdown").style.display = "none";
   showModal("gateway_modal", "#btn_test_proxy");
   loadGatewayStatus();
   if (gatewayPollInterval) clearInterval(gatewayPollInterval);
@@ -6164,7 +5295,6 @@ let logsRequestInFlight = false;
 const MAX_RENDERED_LOG_LINES = 300;
 
 function openLogsModal() {
-  $("admin_dropdown").style.display = "none";
   showModal("logs_modal", "#log_filter_select");
   loadLogs();
   if (logsPollInterval) clearInterval(logsPollInterval);
@@ -6343,16 +5473,21 @@ def check_proxy_health() -> dict[str, Any]:
             proxy_url = f"socks5h://{p_host}:{LOCAL_PROXY_PORT}"
             proxy_user, proxy_pass = proxy_server.get_proxy_credentials()
             cmd = [
-                "curl", "-s",
+                "curl", "-q", "-sS", "--noproxy", "", "--proto", "=https",
                 "-w", "\n%{time_total} %{http_code}",
                 "-x", proxy_url,
                 url,
                 "--max-time", "5"
             ]
+            curl_config = None
             if proxy_user is not None and proxy_pass is not None:
-                cmd.extend(["--proxy-user", f"{proxy_user}:{proxy_pass}"])
+                cmd.extend(["--config", "-"])
+                credential = f"{proxy_user}:{proxy_pass}".replace("\\", "\\\\").replace('"', '\\"')
+                if any(ord(char) < 32 or ord(char) == 127 for char in credential):
+                    return None
+                curl_config = f'proxy-user = "{credential}"\n'
             try:
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+                res = subprocess.run(cmd, input=curl_config, capture_output=True, text=True, timeout=6)
                 if res.returncode == 0:
                     lines = res.stdout.strip().splitlines()
                     if len(lines) >= 2:
@@ -6360,18 +5495,23 @@ def check_proxy_health() -> dict[str, Any]:
                         time_info = lines[1].strip().split()
                         if len(time_info) == 2:
                             total_time_str, http_code = time_info
-                            if http_code == "200" and ip:
+                            if http_code == "200":
+                                ip = vpn_utils.public_ip(ip)
+                                if not ip:
+                                    continue
                                 latency_ms = int(float(total_time_str) * 1000)
                                 return {"ok": True, "ip": ip, "latency_ms": latency_ms}
-            except Exception:
+            except FileNotFoundError:
+                raise RuntimeError("缺少出口检查依赖 curl")
+            except (ValueError, OSError, subprocess.SubprocessError):
                 pass
         return None
 
     try:
-        result = _curl_check_ip("http://ip.sb")
+        result = _curl_check_ip("https://api.ipify.org")
         if result:
             return result
-        result = _curl_check_ip("http://api.ipify.org")
+        result = _curl_check_ip("https://api.ip.sb/ip")
         if result:
             return result
             
@@ -6509,9 +5649,8 @@ def active_node_pinger() -> None:
                 if node:
                     ip = node.get("ip") or node.get("remote_host")
                     port = parse_int(node.get("remote_port"))
-                    fallback = parse_int(node.get("ping"))
                     if ip:
-                        latency = vpn_utils.ping_latency_ms(ip, port, fallback)
+                        latency = vpn_utils.ping_latency_ms(ip, port)
                         if latency > 0:
                             set_state(active_node_latency=f"{latency} ms")
                         else:
@@ -6529,14 +5668,66 @@ def active_node_pinger() -> None:
         time.sleep(10)
 
 
+def reserve_login_attempt(address: str) -> bool:
+    now = time.monotonic()
+    with lock:
+        for key in list(login_attempts):
+            if now - login_attempts[key][-1] >= 60:
+                del login_attempts[key]
+        if address not in login_attempts and len(login_attempts) >= 1024:
+            return False
+        attempts = login_attempts.setdefault(address, deque())
+        while attempts and now - attempts[0] >= 60:
+            attempts.popleft()
+        if len(attempts) >= 10:
+            return False
+        attempts.append(now)
+        return True
+
+
 class Handler(BaseHTTPRequestHandler):
+    def uses_https(self) -> bool:
+        if not UI_TRUST_LOOPBACK_PROXY:
+            return False
+        address = ipaddress.ip_address(self.client_address[0])
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        return address.is_loopback and self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+    def request_origin_allowed(self) -> bool:
+        if self.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}:
+            return False
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True  # Non-browser clients may omit Origin.
+        scheme = "https" if self.uses_https() else "http"
+        try:
+            source = urllib.parse.urlsplit(origin)
+            host = urllib.parse.urlsplit(f"{scheme}://{self.headers.get('Host', '')}")
+            default_port = 443 if scheme == "https" else 80
+            return (
+                source.scheme == scheme and source.hostname and source.hostname == host.hostname
+                and source.username is None and not (source.path or source.query or source.fragment)
+                and (source.port or default_port) == (host.port or default_port)
+            )
+        except ValueError:
+            return False
+
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if self.uses_https():
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+
     def get_secret_path(self) -> str:
         ui_cfg = load_ui_config()
-        return ui_cfg.get("secret_path", "EJsW2EeBo9lY")
+        return ui_cfg["secret_path"]
 
-    def is_authorized(self) -> bool:
+    def is_authorized(self, recent: bool = False) -> bool:
         ui_cfg = load_ui_config()
-        pwd = ui_cfg.get("password")
+        pwd = ui_cfg.get("password_hash")
         if not pwd:
             print("[Auth] 管理后台密码为空，已拒绝访问。请检查 ui_auth.json。", flush=True)
             return False
@@ -6556,10 +5747,16 @@ class Handler(BaseHTTPRequestHandler):
             
         purge_expired_sessions()
         with lock:
-            exp_time = active_sessions.get(session_token)
-            if exp_time is not None and exp_time > time.time():
-                return True
-        return False
+            session = active_sessions.get(session_token)
+            if session is None:
+                return False
+            exp_time, username, password_hash = session
+            config = load_ui_config()
+            if (username, password_hash) != (config.get("username"), config.get("password_hash")):
+                active_sessions.pop(session_token, None)
+                return False
+            now = time.time()
+            return exp_time > now and (not recent or now - (exp_time - UI_SESSION_TTL_SECONDS) < 600)
 
     def validate_path(self) -> str:
         secret_path = self.get_secret_path()
@@ -6601,6 +5798,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length) if length > 0 else b""
 
     def read_json_body(self, max_bytes: int = 65536) -> dict[str, Any]:
+        if self.headers.get("Content-Length", "0") != "0" and self.headers.get_content_type() != "application/json":
+            raise ValueError("请求体需要 application/json")
         body = self.read_request_body(max_bytes)
         if not body:
             return {}
@@ -6625,40 +5824,57 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
         elif effective_path == "/api/nodes":
             global last_active_ping_time, last_active_latency, active_openvpn_node_id
-            nodes = read_nodes()
-            connection_state = get_state()
-            connection_ready = connection_ready_for_ui(connection_state)
-            active_node = next((n for n in nodes if connection_ready and n.get("id") == active_openvpn_node_id), None)
+            since = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("after", [""])[0]
+            with node_changes:
+                if since == str(node_revision) and not service_stopping.is_set():
+                    if not node_watch_slots.acquire(blocking=False):
+                        self.send_json({"error": "正在同步的页面较多，请稍后重试"}, HTTPStatus.TOO_MANY_REQUESTS)
+                        return
+                    try:
+                        node_changes.wait_for(lambda: str(node_revision) != since or service_stopping.is_set(), timeout=12)
+                    finally:
+                        node_watch_slots.release()
+                    if not self.is_authorized():
+                        self.send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                        return
+                revision = str(node_revision)
+                nodes = read_nodes()
+                connection_state = get_state()
+                connection_ready = connection_ready_for_ui(connection_state)
+                current_active_id = active_openvpn_node_id if connection_ready else ""
+
+            active_node = next((n for n in nodes if n.get("id") == current_active_id), None)
             for n in nodes:
-                n["active"] = bool(connection_ready and n.get("id") == active_openvpn_node_id)
+                n["active"] = n.get("id") == current_active_id
             if active_node:
                 ip = active_node.get("ip") or active_node.get("remote_host")
                 if ip:
                     now = time.time()
                     if now - last_active_ping_time > 15.0:
                         last_active_ping_time = now
-                        def bg_ping(ip_addr: str, port: int, fallback: int) -> None:
+                        def bg_ping(ip_addr: str, port: int, node_id: str) -> None:
                             global last_active_latency
                             try:
-                                latency = vpn_utils.ping_latency_ms(ip_addr, port, fallback)
-                                if latency > 0:
+                                latency = vpn_utils.ping_latency_ms(ip_addr, port)
+                                if latency > 0 and active_openvpn_node_id == node_id:
                                     last_active_latency = latency
                             except Exception:
                                 pass
                         threading.Thread(
                             target=bg_ping, 
-                            args=(ip, parse_int(active_node.get("remote_port")), parse_int(active_node.get("ping"))),
+                            args=(ip, parse_int(active_node.get("remote_port")), current_active_id),
                             daemon=True
                         ).start()
                     if last_active_latency > 0:
                         active_node["latency_ms"] = last_active_latency
             stripped_nodes = []
-            for n in nodes:
+            for n in sort_all_nodes(nodes):
                 stripped = n.copy()
                 if "config_text" in stripped:
                     del stripped["config_text"]
                 stripped_nodes.append(stripped)
-            self.send_json({"nodes": stripped_nodes, "state": get_state()})
+            connection_state["valid_nodes"] = sum(n.get("probe_status") == "available" for n in nodes)
+            self.send_json({"nodes": stripped_nodes, "state": connection_state, "revision": revision})
         elif effective_path == "/api/check_update":
             try:
                 self.send_json(check_latest_release())
@@ -6790,26 +6006,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         global is_connecting
+        if not self.request_origin_allowed():
+            self.send_json({"error": "请求来源不匹配"}, HTTPStatus.FORBIDDEN)
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") or len(lengths) > 1 or any(not re.fullmatch(r"[0-9]{1,9}", v) for v in lengths):
+            self.send_json({"error": "请求体格式无效"}, HTTPStatus.BAD_REQUEST)
+            return
+        if lengths and int(lengths[0]) and self.headers.get_content_type() != "application/json":
+            self.send_json({"error": "请求体需要 application/json"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            return
         effective_path = self.validate_path()
         if effective_path == "": return
         
         if effective_path == "/api/login":
+            address = self.client_address[0]
+            if not reserve_login_attempt(address):
+                self.send_json({"error": "登录尝试过多，请稍后再试"}, HTTPStatus.TOO_MANY_REQUESTS)
+                return
             try:
                 payload = self.read_json_body()
                 input_pwd = str(payload.get("password") or "")
                 input_uname = str(payload.get("username") or "")
                 
                 ui_cfg = load_ui_config()
-                expected_pwd = ui_cfg.get("password", "")
                 expected_uname = ui_cfg.get("username", "admin")
                 
-                password_matches = bool(expected_pwd) and secrets.compare_digest(input_pwd, str(expected_pwd))
-                username_matches = secrets.compare_digest(input_uname, str(expected_uname))
+                password_matches = auth_store.verify_password(ui_cfg, input_pwd)
+                username_matches = secrets.compare_digest(input_uname.encode(), str(expected_uname).encode())
                 if password_matches and username_matches:
                     token = uuid.uuid4().hex
                     purge_expired_sessions()
                     with lock:
-                        active_sessions[token] = time.time() + 30 * 24 * 3600
+                        login_attempts.pop(address, None)
+                        active_sessions[token] = (time.time() + UI_SESSION_TTL_SECONDS, expected_uname, ui_cfg["password_hash"])
+                    try:
+                        (DATA_DIR / "ui_bootstrap.json").unlink(missing_ok=True)
+                    except OSError:
+                        log_to_json("WARNING", "Web", "无法删除首次登录凭据文件 ui_bootstrap.json")
                     body = json.dumps({"ok": True}).encode("utf-8")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -6817,7 +6051,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Cache-Control", "no-store")
                     secret_path = self.get_secret_path()
                     cookie_path = f"/{secret_path}/" if secret_path else "/"
-                    self.send_header("Set-Cookie", f"session={token}; Path={cookie_path}; HttpOnly; SameSite=Lax; Max-Age=2592000")
+                    secure = "; Secure" if self.uses_https() else ""
+                    self.send_header("Set-Cookie", f"session={token}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age={UI_SESSION_TTL_SECONDS}{secure}")
                     self.end_headers()
                     self.wfile.write(body)
                 else:
@@ -6847,7 +6082,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Set-Cookie", f"session=; Path={cookie_path}; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+                secure = "; Secure" if self.uses_https() else ""
+                self.send_header("Set-Cookie", f"session=; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
                 self.end_headers()
                 self.wfile.write(body)
             except Exception as exc:
@@ -6859,6 +6095,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if effective_path == "/api/update_credentials":
+            if not self.is_authorized(recent=True):
+                self.send_json({"error": "请重新登录后在 10 分钟内修改安全设置"}, HTTPStatus.FORBIDDEN)
+                return
             try:
                 payload = self.read_json_body()
                 new_username = str(payload.get("username") or "").strip()
@@ -6867,7 +6106,7 @@ class Handler(BaseHTTPRequestHandler):
                 new_suffix = str(payload.get("secret_path") or "").strip()
                 
                 ui_cfg = load_ui_config()
-                if not new_username or (not new_password and not ui_cfg.get("password")):
+                if not new_username or (not new_password and not ui_cfg.get("password_hash")):
                     self.send_json({"ok": False, "error": "用户名不能为空；首次设置时密码不能为空"}, HTTPStatus.BAD_REQUEST)
                     return
                 
@@ -6884,9 +6123,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
 
                 expected_username = ui_cfg.get("username", "")
-                expected_password = ui_cfg.get("password", "")
+                password_changed = bool(new_password and not auth_store.verify_password(ui_cfg, new_password))
                 expected_port = ui_cfg.get("port", 8787)
-                expected_suffix = ui_cfg.get("secret_path", "EJsW2EeBo9lY")
+                expected_suffix = ui_cfg["secret_path"]
 
                 if ports_conflict(new_port_int, ui_cfg.get("proxy_port", 7928)):
                     self.send_json({"ok": False, "error": "网页管理端口不能与代理出站端口相同"}, HTTPStatus.BAD_REQUEST)
@@ -6894,12 +6133,12 @@ class Handler(BaseHTTPRequestHandler):
 
                 ui_cfg["username"] = new_username
                 if new_password:
-                    ui_cfg["password"] = new_password
+                    auth_store.set_password(ui_cfg, new_password)
                 ui_cfg["port"] = new_port_int
                 ui_cfg["secret_path"] = new_suffix
                 
                 auth_file = DATA_DIR / "ui_auth.json"
-                reauth_required = new_username != expected_username or (new_password and new_password != expected_password)
+                reauth_required = new_username != expected_username or password_changed
                 with lock:
                     DATA_DIR.mkdir(exist_ok=True, parents=True)
                     write_json(auth_file, ui_cfg)
@@ -6910,12 +6149,7 @@ class Handler(BaseHTTPRequestHandler):
                 if restart_needed:
                     self.send_json({"ok": True, "restart_needed": True, "reauth_required": reauth_required, "message": "配置更新成功，网页管理端口或路径已变更，将在 2 秒内重启..."})
                     
-                    def restart_server():
-                        time.sleep(2)
-                        print("[系统] 管理后台安全配置更新，进程即将退出以触发自动重启...", flush=True)
-                        os._exit(0)
-                    
-                    threading.Thread(target=restart_server, daemon=True).start()
+                    schedule_service_restart()
                 else:
                     self.send_json({"ok": True, "restart_needed": False, "reauth_required": reauth_required, "message": "账号密码配置更新成功，已即时生效！"})
             except Exception as exc:
@@ -6980,12 +6214,7 @@ class Handler(BaseHTTPRequestHandler):
                 if restart_needed:
                     self.send_json({"ok": True, "restart_needed": True, "message": "配置更新成功，代理出站端口变更，将在 2 秒内重启..."})
                     
-                    def restart_server():
-                        time.sleep(2)
-                        print("[系统] 代理出站端口变更，进程即将退出以触发自动重启...", flush=True)
-                        os._exit(0)
-                    
-                    threading.Thread(target=restart_server, daemon=True).start()
+                    schedule_service_restart()
                 else:
                     message = policy_message or "配置更新成功，已即时生效！"
                     self.send_json({"ok": True, "restart_needed": False, "message": message})
@@ -7120,33 +6349,21 @@ class Handler(BaseHTTPRequestHandler):
                 if not maintenance_lock.acquire(blocking=False):
                     self.send_json({"ok": False, "error": "当前已有连接或节点维护任务正在运行，请稍后再试"}, HTTPStatus.CONFLICT)
                     return
-                with lock:
-                    if is_connecting:
-                        maintenance_lock.release()
-                        self.send_json({"ok": False, "error": "当前已有连接或节点维护任务正在运行，请稍后再试"}, HTTPStatus.CONFLICT)
-                        return
-                    is_connecting = True
                 try:
-                    set_state(is_connecting=True, last_check_message="正在手动测试节点可用性...")
                     tested_nodes = test_multiple_nodes(node_ids)
                     self.send_json({"ok": True, "nodes": tested_nodes})
                 finally:
-                    with lock:
-                        is_connecting = False
-                    set_state(is_connecting=False)
                     maintenance_lock.release()
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/disconnect":
             try:
                 cancel_background_refill()
-                cancel_pending_connection_attempt()
-                ui_cfg = load_ui_config()
-                ui_cfg["connection_enabled"] = False
-                auth_file = DATA_DIR / "ui_auth.json"
                 with lock:
-                    DATA_DIR.mkdir(exist_ok=True, parents=True)
-                    write_json(auth_file, ui_cfg)
+                    ui_cfg = load_ui_config()
+                    ui_cfg["connection_enabled"] = False
+                    write_json(DATA_DIR / "ui_auth.json", ui_cfg)
+                cancel_pending_connection_attempt()
                 
                 clear_active_connection_state("手动断开连接")
                 global last_active_ping_time, last_active_latency
@@ -7163,6 +6380,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 payload = self.read_json_body()
                 self.send_json({"ok": True, "message": connect_node(str(payload.get("id") or ""))})
+            except NodeNotReady as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
             except ConnectionCancelled as exc:
                 self.send_json({"ok": False, "cancelled": True, "error": str(exc)}, HTTPStatus.CONFLICT)
             except RuntimeError as exc:
@@ -7192,20 +6411,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not maintenance_lock.acquire(blocking=False):
                     self.send_json({"ok": False, "error": "当前已有连接或节点维护任务正在运行，请稍后再试"}, HTTPStatus.CONFLICT)
                     return
-                with lock:
-                    if is_connecting:
-                        maintenance_lock.release()
-                        self.send_json({"ok": False, "error": "当前已有连接或节点维护任务正在运行，请稍后再试"}, HTTPStatus.CONFLICT)
-                        return
-                    is_connecting = True
                 try:
-                    set_state(is_connecting=True, last_check_message="正在手动测试节点可用性...")
                     updated_node = test_node_by_id(node_id)
                     self.send_json({"ok": True, "node": updated_node})
                 finally:
-                    with lock:
-                        is_connecting = False
-                    set_state(is_connecting=False)
                     maintenance_lock.release()
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -7236,16 +6445,23 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
+class TeeFileHandler(RotatingFileHandler):
+    def handleError(self, record: LogRecord) -> None:
+        # Logging to the redirected stderr here would recurse on disk errors.
+        pass
+
+
 class Tee:
     def __init__(self, file_path: str):
         Path(file_path).parent.mkdir(exist_ok=True, parents=True)
-        self.file = open(file_path, "a", encoding="utf-8")
         self.stdout = sys.stdout
+        self.file = TeeFileHandler(file_path, maxBytes=8 * 1024 * 1024, backupCount=3, encoding="utf-8")
+        self.file.terminator = ""
 
-    def write(self, data: str) -> None:
+    def write(self, data: str) -> int:
         self.stdout.write(data)
-        self.file.write(data)
-        self.file.flush()
+        self.file.handle(LogRecord("aimilivpn", 20, __file__, 0, "%s", (data,), None))
+        return len(data)
 
     def flush(self) -> None:
         self.stdout.flush()
@@ -7257,10 +6473,44 @@ class Tee:
     def __getattr__(self, attr: str) -> Any:
         return getattr(self.stdout, attr)
 
+
+def request_service_stop(signum=None, frame=None) -> None:
+    service_stopping.set()
+    ip_enrichment_wakeup.set()
+    notify_node_changes()
+    if service_http_server is not None:
+        threading.Thread(target=service_http_server.shutdown, daemon=True).start()
+
+
+def schedule_service_restart() -> None:
+    timer = threading.Timer(1, request_service_stop)
+    timer.daemon = True
+    timer.start()
+
+
 def main() -> None:
+    global service_http_server, UI_HOST, UI_PORT, LOCAL_PROXY_PORT
+    vpn_utils.enrichment_stop_event = service_stopping
+    signal.signal(signal.SIGTERM, request_service_stop)
+    signal.signal(signal.SIGINT, request_service_stop)
     ensure_dirs()
-    kill_existing_openvpn_processes()
-    
+    cfg = load_ui_config()
+    proxy_server.get_proxy_credentials()
+    proxy_listener, LOCAL_PROXY_PORT = panel_access.bind_available(
+        proxy_server.open_proxy_listener, LOCAL_PROXY_HOST, LOCAL_PROXY_PORT, exclude=(UI_PORT,)
+    )
+    try:
+        server, UI_PORT = panel_access.bind_available(
+            lambda host, port: DualStackHTTPServer((host, port), Handler), UI_HOST, UI_PORT, exclude=(LOCAL_PROXY_PORT,)
+        )
+        if cfg["host"] in ("::", "::1", "") and server.address_family == socket.AF_INET:
+            UI_HOST = server.server_address[0]
+        if (cfg["host"], cfg["port"], cfg["proxy_port"]) != (UI_HOST, UI_PORT, LOCAL_PROXY_PORT):
+            cfg.update(host=UI_HOST, port=UI_PORT, proxy_port=LOCAL_PROXY_PORT)
+            write_json(DATA_DIR / "ui_auth.json", cfg)
+    except BaseException:
+        proxy_listener.close()
+        raise
     log_file = DATA_DIR / "vpngate.log"
     tee = Tee(str(log_file))
     sys.stdout = tee
@@ -7271,7 +6521,8 @@ def main() -> None:
         {
             "api_url": API_URL,
             "mirror_url": MIRROR_HTTPS_URL,
-            "target_valid_nodes": TARGET_VALID_NODES,
+            "scan_phase": "fetching",
+            "scan_message": "正在准备首个可用节点",
             "fetch_interval_seconds": FETCH_INTERVAL_SECONDS,
             "check_interval_seconds": CHECK_INTERVAL_SECONDS,
             "local_proxy": f"http://{'[' + LOCAL_PROXY_HOST + ']' if ':' in LOCAL_PROXY_HOST else LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}",
@@ -7279,7 +6530,7 @@ def main() -> None:
             "last_fetch_status": "starting",
             "last_fetch_source": "",
             "last_check_message": "服务已启动，正在初始化网络并获取候选 VPN 节点...",
-            "is_connecting": True,
+            "is_connecting": False,
             "tunnel_ready": False,
             "proxy_ready": False,
             "proxy_ok": False,
@@ -7288,63 +6539,32 @@ def main() -> None:
             "blacklisted_nodes": 0,
         },
     )
-    threading.Thread(target=proxy_server.start_proxy_server, args=(LOCAL_PROXY_HOST, LOCAL_PROXY_PORT), daemon=True).start()
-    
-    # Wait for the gateway to officially start
-    print("[网关] 正在启动代理网关...", flush=True)
-    gateway_ready = False
-    is_ipv6 = ":" in LOCAL_PROXY_HOST
-    af = socket.AF_INET6 if is_ipv6 else socket.AF_INET
-    for _ in range(30):
-        s = None
-        try:
-            s = socket.socket(af, socket.SOCK_STREAM)
-            s.settimeout(0.5)
-            connect_host = LOCAL_PROXY_HOST
-            if connect_host in ("::", "0.0.0.0", ""):
-                connect_host = "::1" if is_ipv6 else "127.0.0.1"
-            try:
-                s.connect((connect_host, LOCAL_PROXY_PORT))
-                gateway_ready = True
-                break
-            except Exception:
-                if connect_host == "::1":
-                    try:
-                        s.close()
-                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                        s.settimeout(0.5)
-                        s.connect(("127.0.0.1", LOCAL_PROXY_PORT))
-                        gateway_ready = True
-                        break
-                    except Exception:
-                        pass
-                raise
-        except Exception:
-            time.sleep(0.5)
-        finally:
-            if s is not None:
-                try:
-                    s.close()
-                except Exception:
-                    pass
-            
-    if gateway_ready:
-        print("[网关] 代理网关已成功启动监听，启动同步与检测脚本...", flush=True)
-    else:
-        print("[警告] 代理网关启动超时，继续执行脚本...", flush=True)
-
-    threading.Thread(target=collector_loop, daemon=True).start()
+    threading.Thread(target=proxy_server.start_proxy_server, args=(LOCAL_PROXY_HOST, LOCAL_PROXY_PORT, proxy_listener), daemon=True).start()
+    preference = reset_cached_probe_results()
+    threading.Thread(target=first_connection_loop, name="first-connection", daemon=True).start()
+    threading.Thread(target=collector_loop, args=(preference,), daemon=True).start()
     threading.Thread(target=ip_enrichment_loop, daemon=True).start()
     threading.Thread(target=background_proxy_checker, daemon=True).start()
     threading.Thread(target=active_node_pinger, daemon=True).start()
     
-    ui_cfg = load_ui_config()
-    ui_host = ui_cfg.get("host", UI_HOST)
-    ui_port = bounded_int(ui_cfg.get("port"), UI_PORT, 1, 65535)
-    
-    print(f"UI: http://{ui_host}:{ui_port}/", flush=True)
+    print(f"UI: http://{UI_HOST}:{UI_PORT}/", flush=True)
     print(f"Proxy: http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}", flush=True)
-    DualStackHTTPServer((ui_host, ui_port), Handler).serve_forever()
+    try:
+        with server:
+            service_http_server = server
+            if not service_stopping.is_set():
+                server.serve_forever()
+    finally:
+        service_http_server = None
+        service_stopping.set()
+        verified_node_wakeup.set()
+        cancel_pending_connection_attempt()
+        stop_active_openvpn()
+        with lock:
+            processes = tuple(openvpn_processes)
+        for process in processes:
+            stop_process(process)
+        tee.flush()
 
 if __name__ == "__main__":
     main()

@@ -13,6 +13,105 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
+INSTALL_DIR="/opt/aimilivpn"
+local_dev=0
+case "${1:-}" in
+    --local-dev) local_dev=1 ;;
+    '') ;;
+    *) echo "用法: bash install.sh [--local-dev]" >&2; exit 1 ;;
+esac
+if [ "$#" -gt 1 ]; then
+    echo "用法: bash install.sh [--local-dev]" >&2
+    exit 1
+fi
+# Running this file from a pipe or as a standalone download installs a verified Release.
+# The packager pins this value in the downloadable install-source.sh asset.
+bootstrap_release=latest
+script_path=${BASH_SOURCE[0]:-}
+SOURCE_DIR=''
+if [[ -n $script_path && -f $script_path ]]; then
+    SOURCE_DIR=$(cd -- "$(dirname -- "$script_path")" && pwd -P)
+fi
+standalone=0
+if [[ -z $SOURCE_DIR || ( ! -e $SOURCE_DIR/vpngate_manager.py && ! -e $SOURCE_DIR/release_utils.py ) ]]; then
+    standalone=1
+fi
+if [[ $standalone == 1 || $bootstrap_release != latest ]]; then
+    if [[ $local_dev == 1 ]]; then
+        echo '--local-dev 需要完整的本地源码目录。' >&2
+        exit 1
+    fi
+    set -euo pipefail
+    for tool in curl sha256sum tar mktemp; do
+        command -v "$tool" >/dev/null || { echo "缺少命令 $tool，请先安装。" >&2; exit 1; }
+    done
+    release_url=https://github.com/OpenMili/aimili-vpngate/releases
+    channel=latest/download
+    if [[ $bootstrap_release != latest ]]; then
+        channel="download/$bootstrap_release"
+    fi
+    work_dir=$(mktemp -d)
+    trap 'rm -rf -- "$work_dir"' EXIT
+    cd -- "$work_dir"
+
+    download() {
+        curl -q --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            --retry 2 --connect-timeout 15 --max-time 120 --max-filesize "$3" --output "$2" "$1"
+    }
+    if [[ $bootstrap_release == latest && ${AIMILIVPN_NONINTERACTIVE:-0} != 1 ]]; then
+        download "$release_url/latest/download/install.sh" menu.sh 262144
+        if [[ -t 0 ]]; then bash menu.sh; else bash menu.sh </dev/tty; fi
+        exit 0
+    fi
+    download "$release_url/$channel/sha256sums.txt" sha256sums.txt 4096
+    manifest=$(<sha256sums.txt)
+    pattern='^([0-9a-fA-F]{64})[[:blank:]]+\*?aimilivpn-(v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})-linux-source\.tar\.gz$'
+    if [[ ! $manifest =~ $pattern ]]; then
+        echo '发行版校验清单格式错误。' >&2; exit 1
+    fi
+    checksum=${BASH_REMATCH[1]}
+    release_tag=${BASH_REMATCH[2]}
+    if [[ $bootstrap_release != latest && $bootstrap_release != "$release_tag" ]]; then
+        echo '校验清单与请求的发行版不一致。' >&2; exit 1
+    fi
+    folder="aimilivpn-$release_tag-linux-source"
+    printf '正在下载并校验 AimiliVPN %s 源码发行包。\n' "$release_tag"
+    download "$release_url/download/$release_tag/$folder.tar.gz" release.tar.gz 16777216
+    printf '%s  release.tar.gz\n' "$checksum" | sha256sum -c -
+
+    # Accept only regular files and directories under the expected package root.
+    LC_ALL=C tar -tvzf release.tar.gz > types
+    if grep -qv '^[-d]' types; then
+        echo '发行包包含不支持的文件类型。' >&2; exit 1
+    fi
+    tar -tzf release.tar.gz > members
+    while IFS= read -r member; do
+        if [[ ( $member != "$folder" && $member != "$folder/"* ) || /$member/ == */../* || $member == *\\* ]]; then
+            echo '发行包包含无效路径。' >&2; exit 1
+        fi
+    done < members
+    tar -xzf release.tar.gz
+    cd -- "$folder"
+    if [[ $(< VERSION) != "${release_tag#v}" || ! -f install.sh || ! -f vpngate_manager.py ]]; then
+        echo '发行包内容与版本不符。' >&2; exit 1
+    fi
+    bash ./install.sh
+    exit 0
+fi
+
+if command -v flock >/dev/null; then
+    exec 8>>/run/aimilivpn-installer.lock
+    flock -n 8 || { echo '另一个 AimiliVPN 安装或卸载正在运行。' >&2; exit 1; }
+fi
+# Both deployment modes share host tunnel and policy-routing resources.
+if command -v docker >/dev/null && docker container inspect aimilivpn >/dev/null 2>&1; then
+    docker_image=$(docker inspect --format '{{.Config.Image}}' aimilivpn)
+    if [[ $docker_image == *aimili-vpngate* ]]; then
+        echo '已安装 AimiliVPN Docker 版。请先卸载原实例，再选择系统版。' >&2
+        exit 1
+    fi
+fi
+
 # 2. Check OS distribution and set package manager
 OS_TYPE=""
 PKG_MGR=""
@@ -23,6 +122,7 @@ fi
 
 case "$OS_TYPE" in
     ubuntu|debian)
+        export NEEDRESTART_MODE=l
         PKG_MGR="apt-get"
         export DEBIAN_FRONTEND=noninteractive
         ;;
@@ -46,29 +146,33 @@ echo -e "${BLUE}==========================================================${PLAI
 echo -e "${BLUE}        欢迎使用 AimiliVPN 一键源码部署与管理脚本${PLAIN}"
 echo -e "${BLUE}==========================================================${PLAIN}"
 
-# 3. Configure GitHub Repository URL
-# Default to the official repository (baoweise-bot/aimili-vpngate)
-DEFAULT_USER="baoweise-bot"
-DEFAULT_REPO="aimili-vpngate"
-
-# Allow custom repository override via command line arguments
-GITHUB_USER="${1:-${DEFAULT_USER}}"
-GITHUB_REPO="${2:-${DEFAULT_REPO}}"
-
-GITHUB_URL="https://github.com/${GITHUB_USER}/${GITHUB_REPO}.git"
+if [ -f "${INSTALL_DIR}/.local_dev" ]; then
+    if [ "$SOURCE_DIR" != "$INSTALL_DIR" ] && [ "$local_dev" = 0 ]; then
+        echo "已启用本地开发模式。请保留本地源码，或先备份后移除 ${INSTALL_DIR}/.local_dev。" >&2
+        exit 1
+    fi
+    local_dev=1
+fi
+app_files=(VERSION README.md LICENSE install.sh vpngate_manager.py vpn_utils.py proxy_server.py snapshot_utils.py auth_store.py release_utils.py panel_access.py)
+for file in "${app_files[@]}" mirror/vpngate.csv mirror/vpngate.meta.json; do
+    if [ ! -f "$SOURCE_DIR/$file" ]; then
+        echo "缺少 $file。请从同一份发行包中校验并解压后运行安装脚本。" >&2
+        exit 1
+    fi
+done
 
 echo -e "\n${YELLOW}[1/4] 正在安装系统基础依赖...${PLAIN}"
 if [ "$PKG_MGR" = "apt-get" ]; then
     echo -e "  -> 正在运行 apt-get update 更新软件源清单..."
     apt-get update -q || true
     echo -e "  -> 正在运行 apt-get install 安装基础依赖包..."
-    apt-get install -y openvpn curl git ca-certificates iptables iproute2 psmisc python3
+    apt-get install -y openvpn curl ca-certificates iptables iproute2 iputils-ping psmisc python3
 elif [ "$PKG_MGR" = "apk" ]; then
     echo -e "  -> 正在运行 apk update 更新软件源清单..."
     apk update || true
     echo -e "  -> 正在运行 apk add 安装基础依赖包..."
     # bash is required for this script itself and some internal logic
-    apk add openvpn curl git ca-certificates iptables iproute2 psmisc python3 bash
+    apk add openvpn curl ca-certificates iptables iproute2 iputils psmisc python3 bash
 elif [ "$PKG_MGR" = "dnf" ] || [ "$PKG_MGR" = "yum" ]; then
     echo -e "  -> 正在运行 $PKG_MGR 安装基础依赖包..."
     if [ "$OS_TYPE" != "fedora" ] && [ "$OS_TYPE" != "amzn" ]; then
@@ -76,51 +180,40 @@ elif [ "$PKG_MGR" = "dnf" ] || [ "$PKG_MGR" = "yum" ]; then
         $PKG_MGR install -y epel-release || true
     fi
     # Try installing packages. Note: iproute or iproute2
-    $PKG_MGR install -y openvpn curl git ca-certificates iptables iproute psmisc python3 || \
-    $PKG_MGR install -y openvpn curl git ca-certificates iptables iproute2 psmisc python3
+    $PKG_MGR install -y openvpn curl ca-certificates iptables iproute iputils psmisc python3 || \
+    $PKG_MGR install -y openvpn curl ca-certificates iptables iproute2 iputils psmisc python3
 fi
 
-# 4. Clone or pull the repository
-INSTALL_DIR="/opt/aimilivpn"
-DEPLOY_BRANCH="main"
+# Compile and stop the old service before replacing its source files.
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || {
+    echo "需要 Python 3.9 或更高版本。" >&2
+    exit 1
+}
+python3 -m py_compile "$SOURCE_DIR/"*.py
 
-echo -e "\n${YELLOW}[2/4] 正在从 GitHub 部署源代码到 ${INSTALL_DIR} (目标分支: ${DEPLOY_BRANCH})...${PLAIN}"
-if [ -f "${INSTALL_DIR}/.local_dev" ]; then
-    echo -e "${GREEN}检测到本地开发模式 (.local_dev)，跳过 git pull/reset 保持本地修改。${PLAIN}"
-else
-    if [ -d "${INSTALL_DIR}" ]; then
-        echo -e "  -> 目录 ${INSTALL_DIR} 已存在，正在更新并强制覆盖本地源码..."
-        cd "${INSTALL_DIR}"
-        git fetch origin "${DEPLOY_BRANCH}" || true
-        git checkout -B "${DEPLOY_BRANCH}" "origin/${DEPLOY_BRANCH}" || true
-        echo -e "  -> 正在强制重置本地源码至 origin/${DEPLOY_BRANCH} ..."
-        if git reset --hard "origin/${DEPLOY_BRANCH}"; then
-            echo -e "${GREEN}  -> 源码更新成功！${PLAIN}"
-        else
-            if git pull origin "${DEPLOY_BRANCH}"; then
-                echo -e "${GREEN}  -> 源码更新成功！${PLAIN}"
-            else
-                echo -e "${YELLOW}  -> 警告: git pull/reset 失败，将保留当前本地源码并继续安装。${PLAIN}"
-            fi
+echo -e "\n${YELLOW}[2/4] 正在部署本地发行包到 ${INSTALL_DIR}...${PLAIN}"
+if ! command -v systemctl >/dev/null 2>&1 && ! command -v rc-service >/dev/null 2>&1; then
+    echo "需要可用的 systemd 或 OpenRC。" >&2
+    exit 1
+fi
+if [ "$SOURCE_DIR" != "$INSTALL_DIR" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet aimilivpn.service; then
+            systemctl stop aimilivpn.service
         fi
-    else
-        echo -e "  -> 正在克隆 GitHub 仓库 ${GITHUB_URL} (分支: ${DEPLOY_BRANCH}) ..."
-        if git clone --branch "${DEPLOY_BRANCH}" --single-branch "${GITHUB_URL}" "${INSTALL_DIR}"; then
-            echo -e "${GREEN}  -> 克隆成功！${PLAIN}"
-        else
-            echo -e "  -> 尝试默认克隆..."
-            if git clone "${GITHUB_URL}" "${INSTALL_DIR}"; then
-                cd "${INSTALL_DIR}"
-                git fetch origin "${DEPLOY_BRANCH}"
-                git checkout -B "${DEPLOY_BRANCH}" "origin/${DEPLOY_BRANCH}"
-                echo -e "${GREEN}  -> 克隆成功！${PLAIN}"
-            else
-                echo -e "${RED}  -> 错误: 无法克隆仓库 ${GITHUB_URL}，请检查网络！${PLAIN}"
-                exit 1
-            fi
-        fi
+    elif rc-service aimilivpn status >/dev/null 2>&1; then
+        rc-service aimilivpn stop
     fi
+    install -d -m 755 "$INSTALL_DIR" "$INSTALL_DIR/mirror"
+    for file in "${app_files[@]}"; do
+        install -m 644 "$SOURCE_DIR/$file" "$INSTALL_DIR/$file"
+    done
+    install -m 644 "$SOURCE_DIR/mirror/vpngate.csv" "$SOURCE_DIR/mirror/vpngate.meta.json" "$INSTALL_DIR/mirror/"
 fi
+if [ "$local_dev" = 1 ]; then
+    touch "$INSTALL_DIR/.local_dev"
+fi
+cd "$INSTALL_DIR"
 
 # 5. Configure Service
 echo -e "\n${YELLOW}[3/4] 正在配置系统服务...${PLAIN}"
@@ -138,6 +231,7 @@ ExecStart=/usr/bin/python3 vpngate_manager.py
 Restart=always
 RestartSec=5
 Environment=DEPLOYMENT_MODE=source
+Environment=PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile=-/etc/default/aimilivpn
 
 [Install]
@@ -153,9 +247,20 @@ elif command -v rc-service >/dev/null 2>&1; then
 description="AimiliVPN OpenVPN Manager with HTTP/SOCKS5 Proxy"
 command="/usr/bin/python3"
 command_args="${INSTALL_DIR}/vpngate_manager.py"
-command_background="yes"
+supervisor="supervise-daemon"
+respawn_delay=3
+respawn_max=0
 directory="${INSTALL_DIR}"
 pidfile="/run/aimilivpn.pid"
+
+start_pre() {
+    export DEPLOYMENT_MODE=source PYTHONDONTWRITEBYTECODE=1
+    if [ -r /etc/default/aimilivpn ]; then
+        set -a
+        . /etc/default/aimilivpn
+        set +a
+    fi
+}
 
 depend() {
     need net
@@ -183,6 +288,14 @@ import termios
 import shutil
 
 INSTALL_DIR = "/opt/aimilivpn"
+sys.path.insert(0, INSTALL_DIR)
+import auth_store
+import panel_access
+import release_utils
+from functools import lru_cache
+
+get_panel_host = lru_cache(maxsize=4)(panel_access.public_host)
+
 LOG_FILE = "/opt/aimilivpn/vpngate_data/vpngate.log"
 
 def generate_random_password():
@@ -204,14 +317,14 @@ def get_app_version():
     try:
         with open(os.path.join(INSTALL_DIR, "VERSION"), "r", encoding="utf-8") as f:
             version = f.read().strip().lstrip("vV")
-        return version or "2.1.5"
+        return version or "2.1.10"
     except Exception:
-        return "2.1.5"
+        return "2.1.10"
 
 def load_ui_cfg():
     import json
     path = "/opt/aimilivpn/vpngate_data/ui_auth.json"
-    cfg = {"host": "::", "port": 8787, "secret_path": "EJsW2EeBo9lY", "password": ""}
+    cfg = {"host": "127.0.0.1", "port": 8787, "secret_path": ""}
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -224,17 +337,23 @@ def load_ui_cfg():
 
 def save_ui_cfg(cfg):
     import json
+    import tempfile
     path = "/opt/aimilivpn/vpngate_data/ui_auth.json"
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    temp_path = None
     try:
-        if os.path.exists(path):
-            os.chmod(path, 0o600)
-        with open(path, "w", encoding="utf-8") as f:
+        fd, temp_path = tempfile.mkstemp(prefix=".ui_auth.", dir=directory)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.chmod(path, 0o600)
+        os.replace(temp_path, path)
         return True
-    except Exception:
+    except OSError:
         return False
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
 
 def load_state():
     import json
@@ -269,56 +388,6 @@ def get_active_node_info():
         except Exception:
             pass
     return None, None
-
-def ping_ip(ip):
-    if not ip:
-        return None
-    try:
-        # Run standard linux ping command with 1 packet and 2 seconds timeout
-        res = subprocess.run(["ping", "-c", "1", "-W", "2", ip], capture_output=True, text=True, timeout=3)
-        if res.returncode == 0:
-            out = res.stdout
-            lines = out.splitlines()
-            for line in lines:
-                if "rtt" in line or "min/avg" in line:
-                    parts = line.split("=")[1].strip().split("/")
-                    if len(parts) >= 2:
-                        avg_rtt = float(parts[1])
-                        return f"{int(avg_rtt)} ms"
-            return "已响应"
-        else:
-            return "检测超时"
-    except Exception:
-        return "无法连接"
-
-def get_public_ip():
-    path = "/opt/aimilivpn/vpngate_data/public_ip.txt"
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                ip = f.read().strip()
-                if ip:
-                    return ip
-        except Exception:
-            pass
-    import urllib.request
-    # Try dual-stack first, then IPv6-only, then IPv4-only
-    for api_url in ["https://api64.ipify.org", "https://api6.ipify.org", "https://api.ipify.org"]:
-        try:
-            req = urllib.request.Request(api_url, headers={"User-Agent": "curl/7.68.0"})
-            with urllib.request.urlopen(req, timeout=2) as r:
-                ip = r.read().decode().strip()
-                if ip:
-                    try:
-                        os.makedirs(os.path.dirname(path), exist_ok=True)
-                        with open(path, "w", encoding="utf-8") as f:
-                            f.write(ip)
-                    except Exception:
-                        pass
-                    return ip
-        except Exception:
-            pass
-    return "您的服务器公网IP"
 
 def check_port_listening(port):
     for host, family in [("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)]:
@@ -425,20 +494,12 @@ def print_status():
     print_line(format_line(f"管理后台 (Port {ui_port})", backend_status))
     print_line(format_line("连接核心 (OpenVPN)", openvpn_status))
     
-    host_cfg = cfg.get("host", "::")
-    if host_cfg in ("127.0.0.1", "localhost"):
-        login_ip = "127.0.0.1"
-    elif host_cfg == "::1":
-        login_ip = "[::1]"
-    elif host_cfg == "::":
-        login_ip = get_public_ip()
-    else:
-        login_ip = f"[{host_cfg}]" if ":" in host_cfg else host_cfg
+    login_ip = get_panel_host(cfg.get("host", "0.0.0.0"))
+    if ":" in login_ip:
+        login_ip = f"[{login_ip}]"
     print_line(format_line("网页登录地址", f"{yellow}http://{login_ip}:{ui_port}/{secret_path}/{reset}"))
     print_line(format_line("网页管理账号", cfg.get("username", "未配置")))
-    curr_pwd = cfg.get("password", "")
-    masked_pwd = curr_pwd if len(curr_pwd) <= 4 else curr_pwd[:3] + "********" + curr_pwd[-2:]
-    print_line(format_line("网页管理密码", masked_pwd))
+    print_line(format_line("网页管理密码", "已设置" if (cfg.get("password_hash") or cfg.get("password")) else "未配置"))
     print_line()
     print_line("【活动节点状态】")
     if is_connecting:
@@ -514,66 +575,33 @@ def show_logs():
     print("正在查看 AimiliVPN 日志 (按 Ctrl+C 退出)...", flush=True)
     if os.path.exists(LOG_FILE):
         try:
-            subprocess.run(["tail", "-f", "-n", "50", LOG_FILE])
+            subprocess.run(["tail", "-F", "-n", "50", LOG_FILE])
         except KeyboardInterrupt:
             pass
     else:
         print(f"日志文件不存在: {LOG_FILE}")
         time.sleep(2)
 
-def update_service():
-    print("正在从 GitHub main 主分支检测正式版更新...", flush=True)
-    if os.path.exists(INSTALL_DIR):
-        try:
-            os.chdir(INSTALL_DIR)
-            if not os.path.exists(".git"):
-                print("错误: 当前安装目录不是 Git 仓库，无法通过 Git 更新。")
-                time.sleep(3)
+def update_service(tag=None):
+    if os.path.exists(os.path.join(INSTALL_DIR, ".local_dev")):
+        print("本地开发模式已启用。请在可信工作区手动更新源码。")
+        raise SystemExit(1)
+    try:
+        release = release_utils.resolve_release(tag)
+        # An explicit tag also allows a deliberate reinstall or rollback.
+        if tag is None and release_utils.version_key(release.tag) <= release_utils.version_key("v" + get_app_version()):
+            print(f"当前版本 v{get_app_version()}，最新发行版 {release.tag}。")
+            return
+        if os.environ.get("AIMILIVPN_NONINTERACTIVE") != "1":
+            confirm = input(f"安装发行版 {release.tag} 并重启服务？(y/N): ").strip().lower()
+            if confirm not in {"y", "yes"}:
+                print("已取消更新。")
                 return
-            
-            branch = "main"
-            subprocess.run(
-                ["git", "fetch", "origin", branch],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            local_commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-            remote_commit = subprocess.run(["git", "rev-parse", f"origin/{branch}"], capture_output=True, text=True).stdout.strip()
-            
-            if local_commit == remote_commit:
-                print("\n【版本状态】当前已是最新版本，无需更新！")
-                override = input("是否强制重新拉取代码并覆盖安装？(y/N): ").strip().lower()
-                if override != 'y':
-                    print("已取消更新。")
-                    time.sleep(1.5)
-                    return
-            else:
-                print(f"\n【检测到更新】本地版本: {local_commit[:8]}，远程最新版本: {remote_commit[:8]}")
-                confirm = input("是否确认开始更新并重启服务？(Y/n): ").strip().lower()
-                if confirm not in ('', 'y', 'yes'):
-                    print("已取消更新。")
-                    time.sleep(1.5)
-                    return
-            
-            print(f"\n正在切换并重置到正式版 origin/{branch} ...", flush=True)
-            subprocess.run(["git", "checkout", "-B", branch, f"origin/{branch}"], check=True)
-            subprocess.run(["git", "reset", "--hard", f"origin/{branch}"], check=True)
-            
-            # Clean up python cache files
-            print("正在清理 Python 缓存 (pycache)...", flush=True)
-            subprocess.run(["find", ".", "-type", "d", "-name", "__pycache__", "-exec", "rm", "-rf", "{}", "+"], check=False)
-            
-            print("代码拉取成功，正在重新运行安装脚本...", flush=True)
-            subprocess.run(["bash", "install.sh"])
-            print("更新已完成！")
-            time.sleep(2)
-        except Exception as e:
-            print(f"更新失败: {e}")
-            time.sleep(4)
-    else:
-        print(f"未找到安装目录: {INSTALL_DIR}")
-        time.sleep(2)
+        release_utils.install_release(release)
+        print("更新已完成！")
+    except Exception as exc:
+        print(f"更新失败: {exc}", file=sys.stderr)
+        raise SystemExit(1)
 
 def uninstall_service():
     confirm = input("确定要完全卸载 AimiliVPN 吗？(y/N): ")
@@ -598,21 +626,10 @@ def uninstall_service():
             os.unlink("/usr/bin/ml")
         except FileNotFoundError:
             pass
-        if shutil.which("ip"):
-            subprocess.run(["ip", "route", "flush", "table", "100"], check=False)
-            while subprocess.run(
-                ["ip", "rule", "del", "table", "100"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            ).returncode == 0:
-                pass
         try:
-            os.unlink("/etc/sysctl.d/99-aimilivpn.conf")
+            os.unlink("/etc/sysctl.d/99-aimilivpn.conf")  # Legacy AimiliVPN file.
         except FileNotFoundError:
             pass
-        if shutil.which("sysctl"):
-            subprocess.run(["sysctl", "--system"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         if os.path.realpath(INSTALL_DIR) == "/opt/aimilivpn" and os.path.isdir(INSTALL_DIR):
             shutil.rmtree(INSTALL_DIR)
         print("AimiliVPN 已卸载！")
@@ -735,6 +752,7 @@ def configure_port():
             break
 
 def configure_credentials():
+    bootstrap = os.path.join(INSTALL_DIR, "vpngate_data", "ui_bootstrap.json")
     cfg = load_ui_cfg()
     while True:
         print("\033[H\033[J", end="")
@@ -742,10 +760,7 @@ def configure_credentials():
         print("                    管理账号密码管理                   ")
         print("=======================================================")
         curr_uname = cfg.get('username', '未配置')
-        curr_pwd = cfg.get('password', '')
-        masked_pwd = curr_pwd if len(curr_pwd) <= 4 else curr_pwd[:3] + "********" + curr_pwd[-2:]
         print(f"当前管理账号: {curr_uname}")
-        print(f"当前管理密码: {masked_pwd}")
         print("  [1] 自定义修改账号密码")
         print("  [2] 随机重置安全密码")
         print("  [3] 返回主菜单")
@@ -758,14 +773,18 @@ def configure_credentials():
             new_uname = input(f"请输入新管理账号 (回车默认 {curr_uname}): ").strip()
             if not new_uname:
                 new_uname = curr_uname
-            new_pwd = input("请输入新管理密码 (不能为空): ")
+            new_pwd = __import__("getpass").getpass("请输入新管理密码 (不能为空): ")
             if not new_pwd:
                 print("错误: 密码不能为空！")
                 time.sleep(2)
                 continue
             cfg['username'] = new_uname
-            cfg['password'] = new_pwd
-            save_ui_cfg(cfg)
+            auth_store.set_password(cfg, new_pwd)
+            if not save_ui_cfg(cfg):
+                print("保存管理凭据失败。")
+                input("\n按任意键返回菜单...")
+                continue
+            os.unlink(bootstrap) if os.path.exists(bootstrap) else None
             print("账号密码修改成功！")
             print(f"您的新管理账号: {new_uname}")
             print(f"您的新管理密码: {new_pwd}")
@@ -773,8 +792,12 @@ def configure_credentials():
         elif key == '2':
             print("\033[H\033[J", end="")
             new_pwd = generate_random_password()
-            cfg['password'] = new_pwd
-            save_ui_cfg(cfg)
+            auth_store.set_password(cfg, new_pwd)
+            if not save_ui_cfg(cfg):
+                print("保存管理凭据失败。")
+                input("\n按任意键返回菜单...")
+                continue
+            os.unlink(bootstrap) if os.path.exists(bootstrap) else None
             print("密码随机重置成功！")
             print(f"您的全新12位安全密码为: {new_pwd}")
             print("密码已保存在本地，不需要重启服务，刷新浏览器即可登录。")
@@ -795,58 +818,6 @@ def getch():
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
     return ch if ch else "q"
-
-def getch_timeout(timeout=1.0):
-    import select
-    fd = sys.stdin.fileno()
-    try:
-        old_settings = termios.tcgetattr(fd)
-    except termios.error:
-        try:
-            r, _, _ = select.select([sys.stdin], [], [], timeout)
-            if r:
-                ch = sys.stdin.read(1)
-                if not ch:
-                    time.sleep(timeout)
-                    return None
-                return ch
-        except Exception:
-            time.sleep(timeout)
-        return None
-    try:
-        tty.setraw(fd)
-        r, _, _ = select.select([sys.stdin], [], [], timeout)
-        if r:
-            ch = sys.stdin.read(1)
-            if not ch:
-                return None
-            return ch
-        return None
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-
-def get_status_state():
-    cfg = load_ui_cfg()
-    state = load_state()
-    proxy_port = cfg.get("proxy_port", 7928)
-    return (
-        cfg.get("port", 8787),
-        cfg.get("secret_path", "EJsW2EeBo9lY"),
-        cfg.get("username", "未配置"),
-        cfg.get("password", ""),
-        cfg.get("host", "0.0.0.0"),
-        state.get("is_connecting", False),
-        state.get("active_openvpn_node_id", ""),
-        state.get("last_check_message", ""),
-        state.get("active_node_latency", ""),
-        state.get("proxy_ip", "-"),
-        state.get("proxy_latency_ms", 0),
-        state.get("proxy_ok", False),
-        check_port_listening(proxy_port),
-        check_service_active("aimilivpn.service"),
-        check_openvpn_process(),
-        get_service_pid("aimilivpn.service")
-    )
 
 def main():
     if os.geteuid() != 0:
@@ -882,7 +853,10 @@ def main():
         elif cmd == "logs":
             show_logs()
         elif cmd == "update":
-            update_service()
+            if len(sys.argv) > 3:
+                print("用法: ml update [vX.Y.Z]", file=sys.stderr)
+                raise SystemExit(1)
+            update_service(sys.argv[2] if len(sys.argv) == 3 else None)
         elif cmd == "uninstall":
             uninstall_service()
         elif cmd == "web":
@@ -979,243 +953,27 @@ if __name__ == "__main__":
 EOF
 chmod +x /usr/bin/ml
 
-# 7. Configure Custom parameters (First-time installation check)
+# The service creates the same credentials for both installation modes.
 AUTH_FILE="${INSTALL_DIR}/vpngate_data/ui_auth.json"
-mkdir -p "${INSTALL_DIR}/vpngate_data"
-
-is_custom="n"
-if [ ! -f "$AUTH_FILE" ]; then
-    if [ -t 0 ] && [ "${AIMILIVPN_NONINTERACTIVE:-0}" != "1" ]; then
-        echo -e "\n${YELLOW}检测到是首次安装，是否需要自定义配置网页端参数（端口/安全后缀/登录账号密码）？${PLAIN}"
-        read -p "是否自定义配置？[y/N]: " is_custom
-    else
-        echo -e "\n${YELLOW}检测到是非交互式/无TTY环境安装，已自动跳过网页端参数自定义配置，采用默认随机参数部署。${PLAIN}"
-    fi
-    
-    # Initialize defaults
-    UI_PORT=8787
-    # generate random secret suffix (12 chars alphanumeric)
-    SECRET_PATH=$(python3 -c "import secrets, string; chars = string.ascii_letters + string.digits; print(''.join(secrets.choice(chars) for _ in range(12)))")
-    # generate random password
-    UI_PASSWORD=$(python3 -c "
-import secrets, string
-chars = string.ascii_letters + string.digits
-while True:
-    pwd = ''.join(secrets.choice(chars) for _ in range(12))
-    if any(c.islower() for c in pwd) and any(c.isupper() for c in pwd) and any(c.isdigit() for c in pwd):
-        print(pwd)
-        break
-")
-    UI_USERNAME=$(python3 -c "
-import secrets, string
-chars = string.ascii_letters + string.digits
-while True:
-    uname = ''.join(secrets.choice(chars) for _ in range(12))
-    if uname[0].isalpha() and any(c.islower() for c in uname) and any(c.isupper() for c in uname) and any(c.isdigit() for c in uname):
-        print(uname)
-        break
-")
-
-    if [[ "$is_custom" =~ ^[Yy]$ ]]; then
-        # Step-by-step custom inputs
-        # 1. Custom port
-        while true; do
-            read -p "请输入自定义管理端口 [1-65535, 默认 8787]: " input_port
-            if [ -z "$input_port" ]; then
-                UI_PORT=8787
-                break
-            fi
-            if [[ "$input_port" =~ ^[0-9]+$ ]] && [ "$input_port" -ge 1 ] && [ "$input_port" -le 65535 ]; then
-                UI_PORT=$input_port
-                break
-            else
-                echo -e "${RED}输入错误: 端口必须是 1 到 65535 之间的数字！${PLAIN}"
-            fi
-        done
-        
-        # 2. Custom suffix
-        while true; do
-            read -p "请输入网页登录自定义安全后缀 [字母与数字组合, 默认随机]: " input_suffix
-            if [ -z "$input_suffix" ]; then
-                break
-            fi
-            if [[ "$input_suffix" =~ ^[A-Za-z0-9]+$ ]]; then
-                SECRET_PATH=$input_suffix
-                break
-            else
-                echo -e "${RED}输入错误: 后缀仅能由英文字母和数字组成！${PLAIN}"
-            fi
-        done
-        
-        # 3. Custom login username and password
-        read -p "请输入登录账号 [默认 $UI_USERNAME]: " input_user
-        if [ -n "$input_user" ]; then
-            UI_USERNAME=$input_user
-        fi
-        
-        while true; do
-            read -p "请输入登录密码 [默认随机生成, 建议包含字母、数字与符号]: " input_pass
-            if [ -z "$input_pass" ]; then
-                break
-            fi
-            if [ ${#input_pass} -ge 4 ]; then
-                UI_PASSWORD=$input_pass
-                break
-            else
-                echo -e "${RED}输入错误: 密码长度不能少于 4 位！${PLAIN}"
-            fi
-        done
-    fi
-
-    # Write config JSON. Values are passed as argv to avoid breaking Python code
-    # when username/password contain quotes, backslashes, or shell metacharacters.
-    python3 - "$AUTH_FILE" "$UI_PORT" "$SECRET_PATH" "$UI_USERNAME" "$UI_PASSWORD" <<'PY'
-import json
-import os
-import sys
-
-auth_file, ui_port, secret_path, username, password = sys.argv[1:6]
-cfg = {
-    "host": "::",
-    "port": int(ui_port),
-    "proxy_port": 7928,
-    "secret_path": secret_path,
-    "username": username,
-    "password": password,
-}
-fd = os.open(auth_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, ensure_ascii=False, indent=2)
-PY
-fi
-chmod 600 "$AUTH_FILE"
+install -d -m 700 "${INSTALL_DIR}/vpngate_data"
+if [ -f "$AUTH_FILE" ]; then chmod 600 "$AUTH_FILE"; fi
 
 # 8. Start service
-# 8.5 Optimize network parameters (rp_filter for policy routing)
-echo -e "\n正在优化网络参数 (配置反向路径过滤 rp_filter=2 以支持策略路由)..."
-if [ -d "/etc/sysctl.d" ]; then
-    cat > /etc/sysctl.d/99-aimilivpn.conf <<EOF
-net.ipv4.conf.all.rp_filter = 2
-net.ipv4.conf.default.rp_filter = 2
-EOF
-    sysctl -p /etc/sysctl.d/99-aimilivpn.conf >/dev/null 2>&1 || true
-else
-    # Fallback to appending to /etc/sysctl.conf
-    if ! grep -q "net.ipv4.conf.all.rp_filter" /etc/sysctl.conf; then
-        echo "" >> /etc/sysctl.conf
-        echo "net.ipv4.conf.all.rp_filter = 2" >> /etc/sysctl.conf
-        echo "net.ipv4.conf.default.rp_filter = 2" >> /etc/sysctl.conf
-    else
-        sed -i 's/net.ipv4.conf.all.rp_filter\s*=\s*[0-9]/net.ipv4.conf.all.rp_filter = 2/g' /etc/sysctl.conf
-        sed -i 's/net.ipv4.conf.default.rp_filter\s*=\s*[0-9]/net.ipv4.conf.default.rp_filter = 2/g' /etc/sysctl.conf
-    fi
-    sysctl -p >/dev/null 2>&1 || true
-fi
-# Apply to currently active interfaces dynamically (prefer native proc write for BusyBox/Alpine compatibility)
-echo "2" > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
-echo "2" > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || sysctl -w net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1 || true
-if [ -d "/proc/sys/net/ipv4/conf" ]; then
-    for dev_dir in /proc/sys/net/ipv4/conf/*; do
-        dev_name=$(basename "$dev_dir")
-        echo "2" > "/proc/sys/net/ipv4/conf/${dev_name}/rp_filter" 2>/dev/null || sysctl -w net.ipv4.conf.${dev_name}.rp_filter=2 >/dev/null 2>&1 || true
-    done
-fi
-
 echo -e "\n正在启动 AimiliVPN 服务并初始化网络..."
-# Avoid treating the previous process' persisted node ID as a successful new
-# connection during upgrades. The service will replace this startup state.
-if [ -f "${INSTALL_DIR}/vpngate_data/state.json" ]; then
-    python3 - "${INSTALL_DIR}/vpngate_data/state.json" <<'PY' 2>/dev/null || true
-import json
-import sys
-from pathlib import Path
-
-state_path = Path(sys.argv[1])
-state = json.loads(state_path.read_text(encoding="utf-8"))
-state["active_openvpn_node_id"] = ""
-state["is_connecting"] = True
-state["last_check_message"] = "服务正在重启并重新建立加密通道..."
-state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-PY
-fi
+service_status=()
 if command -v systemctl >/dev/null 2>&1; then
-    systemctl restart aimilivpn.service || true
+    systemctl restart aimilivpn.service
+    service_status=(systemctl is-active --quiet aimilivpn.service)
 elif command -v rc-service >/dev/null 2>&1; then
-    rc-service aimilivpn restart || true
+    rc-service aimilivpn restart
+    service_status=(rc-service aimilivpn status)
 fi
 
-# Wait and poll for node loading and active connection
-echo -e "\n正在等待 AimiliVPN 首次获取节点并建立加密通道 (此过程可能需要 5-90 秒)..."
-ACTIVE_ID=""
-LAST_MSG=""
-for i in {1..90}; do
-    if [ -f "${INSTALL_DIR}/vpngate_data/state.json" ]; then
-        ACTIVE_ID=$(python3 -c "import json; print(json.load(open('${INSTALL_DIR}/vpngate_data/state.json')).get('active_openvpn_node_id', ''))" 2>/dev/null || echo "")
-        IS_CONN=$(python3 -c "import json; print(json.load(open('${INSTALL_DIR}/vpngate_data/state.json')).get('is_connecting', False))" 2>/dev/null || echo "False")
-        CUR_MSG=$(python3 -c "import json; print(json.load(open('${INSTALL_DIR}/vpngate_data/state.json')).get('last_check_message', ''))" 2>/dev/null || echo "")
-        
-        if [ "$IS_CONN" = "False" ] || [ "$IS_CONN" = "false" ]; then
-            if [ -n "$ACTIVE_ID" ] && ip link show dev tun0 >/dev/null 2>&1 && pidof openvpn >/dev/null 2>&1; then
-                echo -e "  -> ${GREEN}[已就绪]${PLAIN} 首次节点连接成功，活动节点: ${GREEN}$ACTIVE_ID${PLAIN}"
-                break
-            else
-                if [ -n "$CUR_MSG" ] && [ "$CUR_MSG" != "$LAST_MSG" ]; then
-                    echo -e "  -> 提示: ${YELLOW}${CUR_MSG}${PLAIN}"
-                    LAST_MSG="$CUR_MSG"
-                fi
-            fi
-        else
-            if [ -n "$CUR_MSG" ] && [ "$CUR_MSG" != "$LAST_MSG" ]; then
-                echo -e "  -> 状态: ${YELLOW}${CUR_MSG}${PLAIN}"
-                LAST_MSG="$CUR_MSG"
-            fi
-        fi
-    else
-        echo -n "."
-    fi
-    sleep 1
-done
-if [ -z "$ACTIVE_ID" ]; then
-    echo -e "  -> ${YELLOW}[加载超时]${PLAIN} 首次节点获取或连接超时，将在后台继续尝试..."
+python3 "$INSTALL_DIR/panel_access.py" health --data-dir "$INSTALL_DIR/vpngate_data" --wait 45
+if ((${#service_status[@]})) && ! "${service_status[@]}" >/dev/null; then
+    echo 'AimiliVPN 服务未保持运行，请检查服务日志。' >&2
+    exit 1
 fi
-
-SECRET_PATH="EJsW2EeBo9lY"
-USERNAME="未配置"
-PASSWORD="未配置"
-UI_PORT=8787
-PROXY_PORT=7928
-AUTH_FILE="${INSTALL_DIR}/vpngate_data/ui_auth.json"
-if [ -f "$AUTH_FILE" ]; then
-    SECRET_PATH=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('secret_path', 'EJsW2EeBo9lY'))" 2>/dev/null || echo "EJsW2EeBo9lY")
-    USERNAME=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('username', '未配置'))" 2>/dev/null || echo "未配置")
-    PASSWORD=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('password', '未配置'))" 2>/dev/null || echo "未配置")
-    UI_PORT=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('port', 8787))" 2>/dev/null || echo "8787")
-    PROXY_PORT=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('proxy_port', 7928))" 2>/dev/null || echo "7928")
-fi
-
-# Get VPS public IP
-echo -e "正在获取 VPS 公网 IP..."
-PUBLIC_IP=$(curl -s --max-time 3 https://api.ipify.org || curl -s --max-time 3 https://ifconfig.me || curl -s --max-time 3 icanhazip.com || echo "您的服务器公网IP")
-echo -n "$PUBLIC_IP" > "${INSTALL_DIR}/vpngate_data/public_ip.txt"
-
-# Get VPS public IPv6
-echo -e "正在获取 VPS 公网 IPv6..."
-PUBLIC_IPV6=$(curl -6 -s --max-time 3 https://api.ipify.org || curl -6 -s --max-time 3 https://ifconfig.me || curl -6 -s --max-time 3 icanhazip.com || echo "")
-
-echo -e "\n${GREEN}==========================================================${PLAIN}"
-echo -e "${GREEN}             AimiliVPN 源码一键部署已完成！${PLAIN}"
-echo -e "${GREEN}==========================================================${PLAIN}"
-echo -e "  * 网页控制面板:  ${BLUE}http://${PUBLIC_IP}:${UI_PORT}/${SECRET_PATH}/${PLAIN}"
-if [ -n "$PUBLIC_IPV6" ]; then
-    echo -e "  * 网页控制面板(IPv6):  ${BLUE}http://[${PUBLIC_IPV6}]:${UI_PORT}/${SECRET_PATH}/${PLAIN}"
-fi
-echo -e "  * 网页管理账号:  ${YELLOW}${USERNAME}${PLAIN}"
-echo -e "  * 网页管理密码:  ${YELLOW}${PASSWORD}${PLAIN}"
-echo -e "  * HTTP/SOCKS5 代理端口:  ${BLUE}http://127.0.0.1:${PROXY_PORT}/${PLAIN}"
-echo -e " --------------------------------------------------------"
-echo -e "  * 快速状态指令:   ${YELLOW}ml status${PLAIN}  或  ${YELLOW}ml${PLAIN}"
-echo -e "  * 查看实时日志:   ${YELLOW}ml logs${PLAIN}"
-echo -e "  * 停止服务:       ${YELLOW}ml stop${PLAIN}"
-echo -e "  * 重启服务:       ${YELLOW}ml restart${PLAIN}"
-echo -e "=========================================================="
-echo
+echo '管理服务已启动。'
+python3 "$INSTALL_DIR/panel_access.py" summary --data-dir "$INSTALL_DIR/vpngate_data"
+echo '管理命令  ml'
